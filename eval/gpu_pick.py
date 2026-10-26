@@ -13,6 +13,7 @@ Exit status 1 (and no output) if nothing qualifies and --wait is not given.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -32,9 +33,17 @@ def query():
     return gpus
 
 
+def allowed():
+    """GPU_PICK_ALLOWED="4,5,6,7" restricts picking to these indices (GPUs reserved for other work stay untouched)."""
+    s = os.environ.get("GPU_PICK_ALLOWED", "").strip()
+    return {int(x) for x in s.split(",") if x.strip()} if s else None
+
+
 def pick(need_gb: float, count: int = 1, margin: float = 0.2, max_util: float = 100.0, exclude=()):
     need_mb = need_gb * 1024.0 * (1.0 + margin)
-    ok = [g for g in query() if g["free_mb"] >= need_mb and g["util"] <= max_util and g["index"] not in exclude]
+    allow = allowed()
+    ok = [g for g in query() if g["free_mb"] >= need_mb and g["util"] <= max_util and g["index"] not in exclude
+          and (allow is None or g["index"] in allow)]
     ok.sort(key=lambda g: (g["used_mb"] / g["total_mb"], g["util"]))
     return ok[: min(count, MAX_GPUS)]
 
