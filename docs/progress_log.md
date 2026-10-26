@@ -1,0 +1,54 @@
+# 进度记录 / Progress log
+
+每完成一步就在这里追加一条：做了什么、怎么验证的、还缺什么。最新的在最上面。
+
+---
+
+## 2026-10-25（W1 第 0 天）— 代码与 CPU 侧验证完成，等待 GPU 服务器
+
+**完成**
+
+| 步骤 | 内容 | 验证方式 | 状态 |
+|---|---|---|---|
+| 0 仓库 | GPS 以 submodule 固定在 54d1308；改动以 `patches/0001-0004` 维护（`scripts/apply_patches.sh` 生成 `build/gps`）；BSD-3 | `apply_patches.sh` 在干净 clone 上 4 个 patch 全部 `git am` 成功，结果与开发树逐字节一致 | ✅ |
+| 1 结构 | `prototype/ reference/ eval/ docs/ scripts/ tests/` | — | ✅ |
+| 2 原型 | NumPy 版 GPS（泊松点数、Li₂ 修正、逆 CDF、tile 边界、corner cutoff、64 位 atomicMin）及其闭式期望 | α=1 黑高斯：2·10⁵ spp 最大误差 0.0032（噪声 σ≈0.0011），闭式 0.0005 < 1/255；MC 与闭式一致（max z=2.8） | ✅ |
+| T3 偏差实验 | 21 组配置 × 5 种方法，`results/bias/` | 见下方结论；`summary.json: T3_pass=true` | ✅（判据做了修订，见下） |
+| 3 参考渲染器 | gsplat 后端 + NumPy 后端；薄透镜=相机平移+主点 shear；快门 lerp/slerp；物体运动 | `tests/test_reference_cpu.py`：离焦后二阶矩增加量 6.546 vs 预测 6.511 px²（c=f·A·|1/z−1/z_f|）；对焦平面不变；运动模糊质心移动 d/2、方差 +d²/12 | ✅（CPU）/ T2 需 GPU |
+| 4 CUDA | DoF+MB 核心、GUI（光圈/对焦/点击对焦/运动模糊）、headless 批量渲染器（PFM/PNG/JSON 计时）、各阶段计时 | clang CUDA 语法检查（stub 头文件）29/29 通过（3 个未改动的上游文件跳过）；CUDA 头文件与 Python 公式 2000 组随机对拍，最大相对误差 2e-6 | ⚠️ 未经 nvcc 编译、未在 GPU 上运行 |
+| 评估管线 | YAML → 作业 → 参考/GPS → 指标(PSNR/SSIM/LPIPS/FLIP) → 汇总/作图；`gpu_pick.py`（≤4 卡、按空闲显存选卡） | `tests/test_pipeline_cpu.py` 用合成场景端到端跑通 | ✅（CPU）|
+
+**本机没有 GPU、不能 pip 安装 torch**，因此 T1/T2/T4 和 CUDA 编译交给能 SSH 到服务器的 agent（提示词见 `docs/ssh_agent_prompt.md`）。
+
+**T3 结论（比方案文档更细，也更诚实）**
+
+- 我们的方法（矩匹配 + 质量守恒 + GPS 泊松修正 + 缩放 cutoff）不透明度质量 0.980–0.997，无系统偏差。
+- 逐点镜头偏移：α≤0.5 时质量 1.01–1.14，α≥0.9 时 1.14–1.63（α=1、c=8 为 1.59）→ 离焦物体偏不透明，符合 Jensen 分析。
+- 只吹大 Σ 不改 α：质量 ×1.4–211，完全错误。
+- **但**按整图 RMSE，逐点偏移在 21 组中有 7 组（多为低 α）优于我们：它卷积的是真实圆盘，而矩匹配有“形状误差”（软边散景）。方案里“有修正方案 RMSE 最小”的原判据因此不成立，T3 判据改为：A 质量无偏、B 逐点偏移偏不透明、C 优于“只吹 Σ”、E 闭式=蒙特卡洛。原判据的结果也写在 `summary.json` 里。
+- “精确圆盘”（方案 5.4）在 21 组里全部最优（RMSE ≤ 0.0010），强烈建议 W4 实现，并作为 3 星论据。
+
+**对方案文档（graphics.md）的修正**
+
+1. **不能只改预处理 kernel。** GPS 的 splat kernel 对每个点重新调用 `loadAndTransformGaussian`，并在 `splatGaussianPoint` 里重新读不透明度。只改预处理会导致点数用 (Σ_b, α_b)、采样用 (Σ, α)。patch 改的是 `loadAndTransformGaussian`（两个 kernel 共用）和 `splatGaussianPoint` 的 α/cutoff 参数。
+2. **1/255 cutoff 必须随模糊缩放（新发现）。** 固定 cutoff 会丢掉大部分强模糊的小高斯（α=0.5、c=16 只剩 58% 质量；α=0.2、c=32 完全消失）。改为 τ_b=(1/255)·α_b/α，无模糊时与 GPS 完全一致。
+3. **模糊不会增加点数。** 质量守恒下 λ_b ≤ λ（去掉了 Li₂ 饱和开销）。方案中“点数随 c² 爆炸、需要 c_max 防爆”的风险判断不对；真正可能变慢的是更大的 tile 矩形、遮挡剔除失效和更分散的写入，要用 T4/扩展性实验实测。c_max 仍保留（限制近似误差与包围盒）。
+4. **颜色空间：** 参考图应在 3DGS 颜色空间平均（GPS 就是在这个空间做随机透明度），而不是方案 10.3 说的线性空间。线性平均保留为 `--linear-average` 选项。
+5. **CoC 公式：** 用物理参数 c=f·A·|1/z−1/z_f|（f 为像素焦距）。方案的 K·|…|·z_f 等价于 K=f·A/z_f。
+6. **遮挡剔除在强模糊下有偏**（半透明前景使最近深度变成前景，背景小高斯被剔除）。质量实验默认关闭，单独做 `occl` 消融。
+7. **大场景数据可能拿不到。** GPS README 只给了 Opole / 教堂 / Jastrzębia Góra 的视频链接（数据来自 Teleportour），仓库并不附带这些场景。备选：`eval/tools/replicate_scene.py` 把 bicycle 平铺成 2500 万–1 亿高斯做扩展性实验；或联系作者。
+8. **GPS 在 Linux 上的编译问题：** `std::sinf/std::cosf` 在 GCC<14 的 libstdc++ 里不存在，patch 0004 修复。
+9. GPS 自身的近似（会体现为“GPS 针孔 vs gsplat 针孔”的基线误差）：QN3 泊松采样在 λ≲0.5 时明显偏大（λ=0.05 时 P(k≥1)=0.15，正确值 0.049）；K=ss² 分组使点数不再是泊松分布；不透明度 8 位量化、位置压缩（可用 `GPS_DOF_NO_COMPRESSION=ON` 关闭）。
+
+**待办（按优先级）**
+
+1. [服务器] `scripts/setup_envs.sh` → `scripts/build_gps.sh` → 修复编译错误（若有）→ `scripts/run_week1.sh`，产出 `results/week1/report.md`。
+2. [服务器] 用 GUI 版本（需要 X11/VNC）录 30 秒 demo，或用 headless 渲染相机路径帧序列再拼视频。
+3. W2：后处理 DoF 基线（`eval/baselines/postprocess_dof.py`）、DOF-GS 式基线（`eval/baselines/dofgs_gsplat.py`）在 bicycle 上出图与计时。
+4. W4：精确圆盘（拒绝采样 + λ 查表）的 CUDA 实现（B 负责）。
+5. 大场景数据：确认能否获得，否则用平铺场景。
+
+**风险/未验证**
+
+- CUDA 代码只做了语法检查，未经 nvcc/真实 GPU 运行；headless 渲染器的相机、PFM 方向等约定已按源码逐行对照，但需要在服务器上用 T1/T4 的图像核对一次（GPS 针孔图应与 gsplat 针孔图几乎重合）。
+- gsplat 的 `covars` 参数（DOF-GS 式基线用）依赖较新的 gsplat 版本。

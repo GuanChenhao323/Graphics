@@ -1,0 +1,18 @@
+# go/no-go T1: plain GPS on bicycle at 1920x1080 (2x2 supersampling, 1 spp per frame).
+# Paper: ~8-13 ms per frame on an RTX 4070 class GPU. Run with --steps jobs,gps,metrics
+name: t1_bicycle_pinhole
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: {every: 20, max: 10}
+resources: {gps_gb: 8, ref_gb: 6}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [64]
+  warmup_frames: 16
+  occlusion_culling: true          # GPS defaults for timing
+  hierarchical_culling: true
+reference: {samples: 1}
+effects:
+  - {name: pinhole}
+variants:
+  - {name: ours}

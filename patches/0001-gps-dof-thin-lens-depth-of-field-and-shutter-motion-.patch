@@ -1,4 +1,4 @@
-From cf43948923eab9f4f8cdfd505492e424f5378824 Mon Sep 17 00:00:00 2001
+From 95ed01dda589f9203c07127fbe94b9d829f6a7fb Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 25 Oct 2026 23:26:55 -0700
 Subject: [PATCH 1/4] gps-dof: thin-lens depth of field and shutter motion blur

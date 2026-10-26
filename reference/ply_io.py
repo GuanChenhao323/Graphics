@@ -38,6 +38,45 @@ class GaussianScene:
                              self.opacities[mask], self.sh[mask], self.sh_degree)
 
 
+def _parse_header(f):
+    header = []
+    while True:
+        line = f.readline()
+        if not line:
+            raise ValueError("unexpected EOF in PLY header")
+        line = line.decode("ascii", errors="replace").strip()
+        header.append(line)
+        if line == "end_header":
+            break
+    n, props, in_vertex = None, [], False
+    for h in header:
+        tok = h.split()
+        if not tok:
+            continue
+        if tok[0] == "element":
+            in_vertex = tok[1] == "vertex"
+            if in_vertex:
+                n = int(tok[2])
+        elif tok[0] == "property" and in_vertex:
+            props.append((tok[2], _PLY_TYPES[tok[1]]))
+    return header, n, np.dtype(props), f.tell()
+
+
+def sample_means_opacity(path: str, max_points: int = 2_000_000, seed: int = 0):
+    """Positions and activated opacities of (a strided subset of) the Gaussians,
+    read through a memory map so that 100M-Gaussian files stay cheap."""
+    if os.path.isdir(path):
+        path = resolve_model_path(path)
+    with open(path, "rb") as f:
+        _, n, dtype, offset = _parse_header(f)
+    mm = np.memmap(path, dtype=dtype, mode="r", offset=offset, shape=(n,))
+    step = max(1, n // max_points)
+    sub = mm[::step]
+    xyz = np.stack([sub["x"], sub["y"], sub["z"]], -1).astype(np.float64)
+    op = 1.0 / (1.0 + np.exp(-sub["opacity"].astype(np.float64)))
+    return xyz, op, n
+
+
 def read_ply_vertices(path: str) -> np.ndarray:
     with open(path, "rb") as f:
         header = []

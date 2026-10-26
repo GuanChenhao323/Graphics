@@ -1,4 +1,4 @@
-From ede79a3640874e3ee2d50e17ad6ce1b55348b91c Mon Sep 17 00:00:00 2001
+From c782da5dc887d07a079dd1bc6f229e347aedeb37 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 25 Oct 2026 23:26:55 -0700
 Subject: [PATCH 3/4] gps-dof: headless batch renderer and build options
@@ -16,16 +16,16 @@ Verified: CMake source filters dry-run with cmake -P. Not yet compiled.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01FQ8NRumsv6W6VfYF3azujp
 ---
- CMakeLists.txt             |  61 +++++-
+ CMakeLists.txt             |  63 +++++-
  src/config.h               |   2 +
  src/dof/headless_main.cu   | 389 +++++++++++++++++++++++++++++++++++++
  src/dof/headless_stubs.cpp |   8 +
- 4 files changed, 458 insertions(+), 2 deletions(-)
+ 4 files changed, 460 insertions(+), 2 deletions(-)
  create mode 100644 src/dof/headless_main.cu
  create mode 100644 src/dof/headless_stubs.cpp
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index f9df0d6..9f8ee31 100644
+index f9df0d6..fca3e2b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -19,6 +19,14 @@ endif()
@@ -81,7 +81,7 @@ index f9df0d6..9f8ee31 100644
  
  # Include dirs
  target_include_directories(${PROJECT_NAME} PUBLIC
-@@ -157,4 +173,45 @@ else()
+@@ -157,4 +173,47 @@ else()
          Threads::Threads
          dl
      )
@@ -124,9 +124,11 @@ index f9df0d6..9f8ee31 100644
 +        "${CMAKE_CURRENT_SOURCE_DIR}/packages/tinybvh"
 +    )
 +    find_package(Threads REQUIRED)
-+    target_link_libraries(gps_headless PRIVATE CUDA::cudart CUDA::cublas Threads::Threads)
++    # static CUDA runtime: the binary runs from any conda env / shell without LD_LIBRARY_PATH tweaks
++    # (GPS includes cublas_v2.h but never calls cuBLAS, so it is not linked)
++    target_link_libraries(gps_headless PRIVATE CUDA::cudart_static Threads::Threads)
 +    if(NOT WIN32)
-+        target_link_libraries(gps_headless PRIVATE dl)
++        target_link_libraries(gps_headless PRIVATE dl rt)
 +    endif()
 +endif()
 diff --git a/src/config.h b/src/config.h

@@ -1,0 +1,145 @@
+"""Image metrics against a reference: PSNR, SSIM, LPIPS (optional), FLIP (optional).
+
+Colour space. GPS (like 3DGS) blends in the 3DGS colour space and its stochastic
+estimate converges to the average of 3DGS renders *in that space*; the reference
+therefore averages in the same space and metrics are computed there by default
+(``--space display``). ``--space linear`` converts both images with the sRGB
+EOTF first (only meaningful if the reference was rendered with
+--linear-average). See docs/math.md, "Colour space".
+
+    python eval/metrics.py --ref out/ref/x.pfm --test out/gps/x.pfm
+    python eval/metrics.py --manifest runs/dof_bicycle/manifest.json --out runs/dof_bicycle/metrics.csv
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "reference"))
+from image_io import read_image, srgb_to_linear  # noqa: E402
+
+_LPIPS = None
+
+
+def psnr(a, b, data_range=1.0):
+    mse = float(np.mean((a - b) ** 2))
+    return float("inf") if mse == 0 else 10.0 * np.log10(data_range ** 2 / mse)
+
+
+def ssim(a, b):
+    from skimage.metrics import structural_similarity
+    return float(structural_similarity(a, b, channel_axis=-1, data_range=1.0))
+
+
+def lpips_vgg(a, b):
+    """LPIPS (VGG). Needs `pip install lpips torch`; returns None if unavailable."""
+    global _LPIPS
+    try:
+        import torch
+        import lpips
+    except ImportError:
+        return None
+    if _LPIPS is None:
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _LPIPS = (lpips.LPIPS(net="vgg", verbose=False).to(dev).eval(), dev)
+    net, dev = _LPIPS
+    ta = torch.tensor(a, dtype=torch.float32).permute(2, 0, 1)[None].to(dev) * 2 - 1
+    tb = torch.tensor(b, dtype=torch.float32).permute(2, 0, 1)[None].to(dev) * 2 - 1
+    with torch.no_grad():
+        return float(net(ta, tb).item())
+
+
+def flip(a, b):
+    """NVIDIA FLIP (LDR). Needs `pip install flip-evaluator`; returns None if unavailable."""
+    try:
+        import flip_evaluator as fe
+    except ImportError:
+        return None
+    _, mean_err, _ = fe.evaluate(np.ascontiguousarray(b, np.float32), np.ascontiguousarray(a, np.float32), "LDR")
+    return float(mean_err)
+
+
+def compare(test, ref, space="display", use_lpips=True, use_flip=True):
+    if test.shape != ref.shape:
+        raise ValueError(f"shape mismatch {test.shape} vs {ref.shape}")
+    if space == "linear":
+        test, ref = srgb_to_linear(test), srgb_to_linear(ref)
+    t = np.clip(np.asarray(test, np.float64), 0, 1)
+    r = np.clip(np.asarray(ref, np.float64), 0, 1)
+    out = {"psnr": psnr(t, r), "ssim": ssim(t, r), "rmse": float(np.sqrt(np.mean((t - r) ** 2))),
+           "mean_signed": float(np.mean(t - r))}
+    if use_lpips:
+        out["lpips"] = lpips_vgg(t.astype(np.float32), r.astype(np.float32))
+    if use_flip:
+        out["flip"] = flip(t.astype(np.float32), r.astype(np.float32))
+    return out
+
+
+def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=True):
+    with open(manifest_path) as f:
+        man = json.load(f)
+    rows = []
+    for e in man["pairs"]:
+        tp, rp = e["test"], e["ref"]
+        if not (os.path.exists(tp) and os.path.exists(rp)):
+            continue
+        m = compare(read_image(tp), read_image(rp), space, use_lpips, use_flip)
+        row = dict(e.get("meta", {}))
+        row.update({"test": os.path.basename(tp), "ref": os.path.basename(rp)})
+        row.update(m)
+        gps_json = os.path.splitext(tp)[0] + ".json"
+        if os.path.exists(gps_json):
+            with open(gps_json) as f:
+                g = json.load(f)
+            row.update({"gpu_ms_median": g.get("gpu_ms_median"), "wall_ms_median": g.get("wall_ms_median"),
+                        "points_mean": g.get("points_mean")})
+            for k, v in (g.get("stage_ms_mean") or {}).items():
+                row[f"stage_{k}_ms"] = v
+        rows.append(row)
+    return rows
+
+
+def write_csv(rows, path):
+    if not rows:
+        print("no rows (missing images?)")
+        return
+    keys = []
+    for r in rows:
+        for k in r:
+            if k not in keys:
+                keys.append(k)
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=keys)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ref")
+    ap.add_argument("--test")
+    ap.add_argument("--manifest")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--space", default="display", choices=["display", "linear"])
+    ap.add_argument("--no-lpips", action="store_true")
+    ap.add_argument("--no-flip", action="store_true")
+    a = ap.parse_args()
+    if a.manifest:
+        rows = evaluate_manifest(a.manifest, a.space, not a.no_lpips, not a.no_flip)
+        out = a.out or os.path.join(os.path.dirname(a.manifest), "metrics.csv")
+        write_csv(rows, out)
+        print(f"{len(rows)} rows -> {out}")
+    elif a.ref and a.test:
+        print(json.dumps(compare(read_image(a.test), read_image(a.ref), a.space, not a.no_lpips, not a.no_flip), indent=2))
+    else:
+        ap.error("give --ref and --test, or --manifest")
+
+
+if __name__ == "__main__":
+    main()

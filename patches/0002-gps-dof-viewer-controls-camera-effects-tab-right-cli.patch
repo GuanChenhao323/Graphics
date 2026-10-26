@@ -1,4 +1,4 @@
-From 5b205b464b620ba9545936ccdfd680b4bf3035e7 Mon Sep 17 00:00:00 2001
+From b4a233bb58babfd758cd497e5cb5273bea971430 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 25 Oct 2026 23:26:55 -0700
 Subject: [PATCH 2/4] gps-dof: viewer controls (camera effects tab, right-click
