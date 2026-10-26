@@ -1,0 +1,79 @@
+From 3250e87940d97875e9655cd015b1c59fa7aa70a6 Mon Sep 17 00:00:00 2001
+From: GuanChenhao323 <chengu323@gmail.com>
+Date: Mon, 26 Oct 2026 05:19:30 -0700
+Subject: [PATCH 6/6] gps-dof: headless per-frame cameras (pose +
+ principal-point offset)
+
+Job field "frame_cameras": one pose per averaged frame, optionally with
+principal_offset_px (output pixels, OpenCV axes), applied as an NDC translation
+after the projection. Lets the headless runner evaluate shared lens / shutter
+sample estimators (eval/tools/shared_sample.py) without touching the kernels.
+---
+ src/dof/headless_main.cu | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
+index 8532a24..e971d55 100644
+--- a/src/dof/headless_main.cu
++++ b/src/dof/headless_main.cu
+@@ -77,12 +77,25 @@ namespace {
+ 		return glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, -1.0f)) * cam.getViewMatrix() * sceneMatrix;
+ 	}
+ 
+-	void update_matrices(RenderSettings& s) {
++	// principal_offset_px: principal-point shift in output pixels, OpenCV image axes (u right, v down),
++	// i.e. the reference's K[0,2] += du, K[1,2] += dv. Applied as a translation in NDC after projection.
++	void update_matrices(RenderSettings& s, glm::vec2 principal_offset_px = glm::vec2(0.0f)) {
+ 		const float aspect = s.get_aspectXY();
+ 		s.cameraPosition = s.camera.getTransform().getPosition();
+ 		s.cameraViewMatrix = view_matrix_for(s.camera, s.sceneMatrix);
+ 		s.culledViewMatrix = s.cameraViewMatrix;
+ 		s.cameraProjectionMatrix = s.camera.getProjectionMatrix(s.fovy, aspect, s.near_view_plane, s.far_view_plane);
++		if (principal_offset_px != glm::vec2(0.0f)) {
++			// x_clip += sx * w_clip  =>  x_ndc += sx  (glm is column-major: P[col][row])
++			const float sx = 2.0f * principal_offset_px.x / static_cast<float>(s.resolution.x);
++			const float sy = -2.0f * principal_offset_px.y / static_cast<float>(s.resolution.y); // NDC y up, v down
++			glm::mat4 P = s.cameraProjectionMatrix;
++			for (int c = 0; c < 4; ++c) {
++				P[c][0] += sx * P[c][3];
++				P[c][1] += sy * P[c][3];
++			}
++			s.cameraProjectionMatrix = P;
++		}
+ 		s.cameraNormalProjectionMatrix = s.camera.getNormalProjectionMatrix(s.fovy, aspect, s.near_view_plane, s.far_view_plane);
+ 		s.frustumPlanes = s.camera.getFrustumPlanesFromViewMatrix(s.fovy, s.cameraViewMatrix, aspect, s.near_view_plane, s.far_view_plane);
+ 		s.copyToGPU();
+@@ -316,11 +329,22 @@ int main(int argc, char** argv) {
+ 		const int warmup = job.value("warmup_frames", 4);
+ 		const int frames = std::max(1, job.value("frames", 16));
+ 		settings.frame = (job.value("seed", 0) % 100000) * 4099; // stays far from int overflow in 4 * frame
++		// "frame_cameras": one pose (+ optional principal_offset_px) per averaged frame, cycled;
++		// warm-up frames use the first entry. Shared lens / shutter samples for the whole frame.
++		const json frame_cams = job.value("frame_cameras", json::array());
+ 
+ 		ERRCHECK(cudaMemset(d_accum, 0, N * sizeof(glm::vec3)));
+ 		std::vector<double> wall_ms, gpu_ms, pre_ms, dist_ms, splat_ms, res_ms, points;
+ 		for (int f = 0; f < warmup + frames; ++f) {
+ 			settings.frame++;
++			if (!frame_cams.empty()) {
++				const json& fc = frame_cams[(f < warmup ? 0 : f - warmup) % frame_cams.size()];
++				set_pose(settings.camera, fc);
++				glm::vec2 pp(0.0f);
++				if (fc.contains("principal_offset_px"))
++					pp = glm::vec2(fc["principal_offset_px"].at(0).get<float>(), fc["principal_offset_px"].at(1).get<float>());
++				update_matrices(settings, pp);
++			}
+ 			ERRCHECK(cudaDeviceSynchronize());
+ 			auto t0 = std::chrono::high_resolution_clock::now();
+ 			ERRCHECK(cudaEventRecord(e0));
+@@ -368,6 +392,7 @@ int main(int argc, char** argv) {
+ 		json rep;
+ 		rep["name"] = name;
+ 		rep["camera_index"] = cam_idx;
++		rep["frame_cameras"] = static_cast<int>(frame_cams.size());
+ 		rep["resolution"] = { W, H };
+ 		rep["fovy"] = settings.fovy;
+ 		rep["supersampling_factor"] = settings.supersampling_factor;
+-- 
+2.55.0.windows.5
+
