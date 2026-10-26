@@ -10,14 +10,16 @@ which GPS's unchanged Poisson opacity correction then renders without bias in op
 > Method and findings: [`docs/math.md`](docs/math.md) · progress and corrections to the plan:
 > [`docs/progress_log.md`](docs/progress_log.md) · GPS code notes: [`docs/gps_notes.md`](docs/gps_notes.md)
 
-## Status (2026-10-25)
+## Status (2026-10-26, A100 server — details in [`docs/daily/2026-10-26.md`](docs/daily/2026-10-26.md))
 
 | | | |
 |---|---|---|
+| T1 build + timing | **PASS**: nvcc build OK; bicycle 1920×1276, 2×2 SS: 5.45 ms/frame (A100); GPS vs gsplat pinhole 36.4 dB | `results/week1/t1/` |
+| T2 reference convergence | **PASS**: PSNR(N=64 vs 256) 43.3–59.0 dB on all 12 DoF references | `results/week1/t4/ref_convergence/` |
 | T3 prototype bias experiment (CPU) | **PASS** (revised criteria, see below) | `results/bias/` |
-| Reference renderer (thin lens, shutter) | CPU tests pass; T2 (GPU, N=64 vs 256 > 40 dB) pending | `reference/`, `tests/test_reference_cpu.py` |
-| CUDA patches (DoF, motion blur, GUI, headless runner) | clang CUDA syntax check 29/29, header ↔ Python parity 2e-6; **not yet compiled with nvcc** | `patches/` |
-| T1 build + timing, T4 CUDA DoF quality/speed | pending (needs the GPU server) | `scripts/run_week1.sh` |
+| T4 CUDA DoF | speed **PASS** (DoF/pinhole 0.92–1.06); quality: 31.6 / 29.3 / 26.8 dB at CoC 4/8/16 px, **systematic bias** from per-Gaussian blur of stacked opaque Gaussians (blurred foreground too opaque) — open question for the plan | `results/week1/` |
+| CUDA patches (DoF, motion blur, GUI, headless runner) | compiled with nvcc 12.9 (sm_80); headless runner verified on GPU; viewer not built (no display) | `patches/` |
+| Motion blur, ablation, scaling, baselines | not run yet | `eval/configs/` |
 
 T3 in one paragraph: our method conserves opacity mass (0.980–0.997 of the analytic
 value in 21 configurations); per-point lens offsets (classic stochastic rasterisation)
