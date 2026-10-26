@@ -61,10 +61,15 @@ def pose_to_c2w(position, rotation) -> np.ndarray:
     return m
 
 
-def gps_camera(entry: dict, target_width: int = 1920) -> PinholeCamera:
-    """The camera GPS renders for a cameras.json entry with --set-target-width."""
+def gps_camera(entry: dict, target_width: int = 1920, size_from: dict | None = None) -> PinholeCamera:
+    """The camera GPS renders for a cameras.json entry with --set-target-width.
+
+    GPS fixes the output resolution once, from the first camera it loads (camera 0,
+    ``can_override_resolution``), but takes fovy from every entry; pass that first
+    entry as ``size_from`` when cameras.json mixes image sizes."""
     W = int(target_width)
-    H = c_roundf(np.float32(W) * (np.float32(entry["height"]) / np.float32(entry["width"])))
+    ref = size_from or entry
+    H = c_roundf(np.float32(W) * (np.float32(ref["height"]) / np.float32(ref["width"])))
     fovy = 2.0 * np.arctan(0.5 * entry["height"] / entry["fy"])
     f = H / (2.0 * np.tan(fovy / 2.0))
     return PinholeCamera(W, H, f, f, W / 2.0, H / 2.0,

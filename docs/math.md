@@ -170,9 +170,13 @@ but it is not what GPS computes.
   received a foreground point, so small background Gaussians behind blur can be culled
   (bias: too little background behind bokeh). Quality experiments therefore run with
   occlusion culling off and an `occl` ablation measures the effect.
-* **Hierarchical (BVH) culling** uses node bounds of the static scene. The patch
-  disables it while object motion is on; for DoF only Gaussians just outside the
-  frustum whose blur would reach inside are lost (a border of width ≤ c_max).
+* **Hierarchical (BVH) culling** uses node bounds of the static scene and the
+  shutter-close frustum. The patch bypasses it under object *and* camera motion blur;
+  for DoF only Gaussians just outside the frustum whose blur would reach inside are
+  lost (a border of width ≤ c_max). The per-Gaussian near-plane / NDC-depth rejection
+  also uses the shutter-close camera, so a Gaussian that is behind the near plane at
+  shutter close contributes no streak, and one whose shutter-open position is behind
+  the camera gets no motion blur.
 
 ## 10. Known approximations (discussion section)
 

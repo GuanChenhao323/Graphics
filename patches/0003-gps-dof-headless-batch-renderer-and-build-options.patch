@@ -1,4 +1,4 @@
-From c782da5dc887d07a079dd1bc6f229e347aedeb37 Mon Sep 17 00:00:00 2001
+From bc1d224f8fcf05c0ba7ac845a0c251b358819c60 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 25 Oct 2026 23:26:55 -0700
 Subject: [PATCH 3/4] gps-dof: headless batch renderer and build options
@@ -18,9 +18,9 @@ Claude-Session: https://claude.ai/code/session_01FQ8NRumsv6W6VfYF3azujp
 ---
  CMakeLists.txt             |  63 +++++-
  src/config.h               |   2 +
- src/dof/headless_main.cu   | 389 +++++++++++++++++++++++++++++++++++++
+ src/dof/headless_main.cu   | 397 +++++++++++++++++++++++++++++++++++++
  src/dof/headless_stubs.cpp |   8 +
- 4 files changed, 460 insertions(+), 2 deletions(-)
+ 4 files changed, 468 insertions(+), 2 deletions(-)
  create mode 100644 src/dof/headless_main.cu
  create mode 100644 src/dof/headless_stubs.cpp
 
@@ -147,10 +147,10 @@ index ff0f7bd..2ac7459 100644
  //#define ENABLE_FREEZING_CULLING // If defined, an option appears in the menu to freeze the frustum so occlusion culling can be inspected. Used in Fig 13. in the paper.
 diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
 new file mode 100644
-index 0000000..2f7a1e0
+index 0000000..c468aff
 --- /dev/null
 +++ b/src/dof/headless_main.cu
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,397 @@
 +// ---------------------------------------------------------------------------
 +// gps-dof headless batch renderer.
 +//
@@ -301,8 +301,9 @@ index 0000000..2f7a1e0
 +		if (job.contains("dof") && !job["dof"].is_null()) {
 +			const json& d = job["dof"];
 +			fx.dof_enabled = d.value("enabled", true);
-+			fx.aperture_radius = d.value("aperture_radius", fx.aperture_radius);
-+			fx.focus_distance = d.value("focus_distance", fx.focus_distance);
++			// required, so that GPS and the reference never fall back to different defaults
++			fx.aperture_radius = d.at("aperture_radius").get<float>();
++			fx.focus_distance = d.at("focus_distance").get<float>();
 +			fx.coc_max_px = d.value("coc_max_px", fx.coc_max_px);
 +		}
 +		else {
@@ -388,6 +389,7 @@ index 0000000..2f7a1e0
 +	}
 +	const CameraEffectsSettings base_fx = settings.camera_effects;
 +	const int default_ss = settings.supersampling_factor;
++	const glm::vec3 base_background = settings.backgroundColor;
 +
 +	json jobs;
 +	{
@@ -430,6 +432,10 @@ index 0000000..2f7a1e0
 +	for (const json& job : job_list) {
 +		const std::string name = job.at("name").get<std::string>();
 +		const int cam_idx = job.value("camera_index", 0);
++		if (cam_idx < 0 || cam_idx >= static_cast<int>(settings.camera_states.size())) {
++			std::cerr << "[gps-dof] job " << name << ": camera_index " << cam_idx << " out of range" << std::endl;
++			continue;
++		}
 +		settings.load_camera_state(cam_idx);
 +		if (job.contains("camera")) set_pose(settings.camera, job["camera"]);
 +
@@ -440,7 +446,7 @@ index 0000000..2f7a1e0
 +		settings.reduce_point_count = job.value("reduce_point_count", true);
 +		settings.cull_small_gaussians = job.value("cull_small_gaussians", false);
 +		settings.profile_stages = job.value("profile_stages", true);
-+		if (job.contains("background")) settings.backgroundColor = vec3_from(job["background"]);
++		settings.backgroundColor = job.contains("background") ? vec3_from(job["background"]) : base_background;
 +
 +		update_matrices(settings);
 +		try {
@@ -453,7 +459,7 @@ index 0000000..2f7a1e0
 +
 +		const int warmup = job.value("warmup_frames", 4);
 +		const int frames = std::max(1, job.value("frames", 16));
-+		settings.frame = job.value("seed", 0) * 1000003;
++		settings.frame = (job.value("seed", 0) % 100000) * 4099; // stays far from int overflow in 4 * frame
 +
 +		ERRCHECK(cudaMemset(d_accum, 0, N * sizeof(glm::vec3)));
 +		std::vector<double> wall_ms, gpu_ms, pre_ms, dist_ms, splat_ms, res_ms, points;
@@ -513,7 +519,9 @@ index 0000000..2f7a1e0
 +		rep["frames"] = frames;
 +		rep["warmup_frames"] = warmup;
 +		rep["occlusion_culling"] = settings.enable_occlusion_culling;
-+		rep["hierarchical_culling"] = settings.enable_hierarchical_culling;
++		// effective value: the patch bypasses BVH culling under motion blur
++		rep["hierarchical_culling"] = settings.enable_hierarchical_culling && !settings.camera_effects.object_motion_enabled
++			&& !(settings.camera_effects.camera_motion_blur && settings.camera_effects.vp_open_valid);
 +		rep["reduce_point_count"] = settings.reduce_point_count;
 +		rep["effects"] = effects_to_json(settings.camera_effects);
 +		rep["wall_ms"] = wall_ms;

@@ -48,7 +48,15 @@ Semantics
   `offset_close`. The exposure starts at the shutter-open camera / `offset_open`.
 * GPS moves each Gaussian linearly in screen space from its open to its close projection;
   the reference interpolates the camera pose with lerp/slerp and object offsets linearly.
-* DoF and motion can be combined in one job.
+* DoF and motion can be combined in one job. `dof` must contain both `aperture_radius` and
+  `focus_distance` (both renderers reject a partial block); a missing `background` means
+  the command-line background (default black) in both.
+* `camera_index` out of range is an error (the job is skipped). The output resolution is set
+  once from camera 0, the field of view from each job's camera (GPS's rule).
+* Under motion blur GPS bypasses BVH culling; the JSON report's `hierarchical_culling` is the
+  effective value.
+* `save_depth` writes the nearest-point view distance of the *last* frame (not averaged);
+  background pixels hold the far plane (10000).
 * Outputs per job (`--out-dir`): `<name>.pfm` (float RGB, PFM row order = bottom-up),
   `<name>.png` (8 bit, top-down), `<name>.json` (GPS: `wall_ms`, `gpu_ms` per frame and
   medians, `stage_ms_mean` {preprocess, distribute, splat, resolve}, `points_mean`,

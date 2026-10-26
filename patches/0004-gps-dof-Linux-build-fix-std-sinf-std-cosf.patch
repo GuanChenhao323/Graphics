@@ -1,4 +1,4 @@
-From c25495bd712496dca9652ddc30460f763df675ab Mon Sep 17 00:00:00 2001
+From 9d6a5f7bc066f69ae9dbed02193b22ceafc539c1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sun, 25 Oct 2026 23:36:24 -0700
 Subject: [PATCH 4/4] gps-dof: Linux build fix (std::sinf/std::cosf)

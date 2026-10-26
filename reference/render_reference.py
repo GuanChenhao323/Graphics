@@ -47,7 +47,9 @@ from rasterize import make_backend  # noqa: E402
 
 def job_effects(job):
     dof = job.get("dof") or {}
-    has_dof = bool(dof) and dof.get("enabled", True) and float(dof.get("aperture_radius", 0)) > 0
+    if dof and ("aperture_radius" not in dof or "focus_distance" not in dof):
+        raise ValueError(f"job {job.get('name')}: dof needs both aperture_radius and focus_distance")
+    has_dof = bool(dof) and dof.get("enabled", True) and float(dof["aperture_radius"]) > 0
     mot = job.get("motion") or {}
     has_cam_mb = "shutter_open_camera_index" in mot or "shutter_open_camera" in mot
     has_obj_mb = bool(mot.get("object"))
@@ -72,8 +74,10 @@ def job_samples(job, n, sampler="sobol", seed=0):
 
 
 def job_camera(job, cams, width):
-    entry = cams[int(job.get("camera_index", 0))]
-    cam = gps_camera(entry, width)
+    idx = int(job.get("camera_index", 0))
+    if not 0 <= idx < len(cams):
+        raise IndexError(f"job {job.get('name')}: camera_index {idx} out of range")
+    cam = gps_camera(cams[idx], width, size_from=cams[0])
     if job.get("camera"):
         cam = with_pose(cam, job["camera"]["position"], job["camera"]["rotation"])
     return cam

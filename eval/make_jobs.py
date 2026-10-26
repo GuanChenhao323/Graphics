@@ -159,7 +159,7 @@ def main(argv=None):
     ref_dir = os.path.join(run, "ref")
     seed = 0
     for ci in cams_idx:
-        cam = gps_camera(entries[ci], width)
+        cam = gps_camera(entries[ci], width, size_from=entries[0])
         depths, weights = (visible_depths(xyz, op, cam) if need_depth else (np.array([]), np.array([])))
         for eff in effects:
             fields, rec = resolve_effect(eff, cam, depths, weights)
