@@ -1,0 +1,40 @@
+From 189ca1568d1674684cd083222d1e96f70cd90866 Mon Sep 17 00:00:00 2001
+From: GuanChenhao323 <chengu323@gmail.com>
+Date: Mon, 26 Oct 2026 02:31:35 -0700
+Subject: [PATCH 5/5] gps-dof: headless resolves --model-path/--camera-path
+ against the working directory
+
+GPS's loader prefixes relative paths with PROJECT_ROOT (the source tree), so
+'gps_headless --model-path data/models/bicycle' run from the repo root loaded
+0 Gaussians and aborted in tiny_bvh (found on the first GPU run, 0414).
+---
+ src/dof/headless_main.cu | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
+index c468aff..8532a24 100644
+--- a/src/dof/headless_main.cu
++++ b/src/dof/headless_main.cu
+@@ -213,10 +213,19 @@ int main(int argc, char** argv) {
+ 	// split off our own arguments, forward the rest to GPS's parser
+ 	std::string jobs_path, out_dir = "out/headless";
+ 	std::vector<char*> gps_args{ argv[0] };
++	// GPS resolves relative paths against PROJECT_ROOT (the source tree), not the working
++	// directory; make --model-path / --camera-path absolute so `data/models/x` works from the repo root.
++	std::vector<std::string> abs_paths;
++	abs_paths.reserve(argc);
+ 	for (int i = 1; i < argc; ++i) {
+ 		std::string a = argv[i];
+ 		if (a == "--jobs" && i + 1 < argc) jobs_path = argv[++i];
+ 		else if (a == "--out-dir" && i + 1 < argc) out_dir = argv[++i];
++		else if ((a == "--model-path" || a == "--camera-path") && i + 1 < argc) {
++			gps_args.push_back(argv[i]);
++			abs_paths.push_back(std::filesystem::absolute(argv[++i]).string());
++			gps_args.push_back(abs_paths.back().data());
++		}
+ 		else gps_args.push_back(argv[i]);
+ 	}
+ 	if (jobs_path.empty()) {
+-- 
+2.55.0.windows.5
+
