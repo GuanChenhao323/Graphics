@@ -1,0 +1,35 @@
+From 22ccdb821b6687e0de491205d5e69f65a596f6f3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 25 Oct 2026 23:36:24 -0700
+Subject: [PATCH 4/4] gps-dof: Linux build fix (std::sinf/std::cosf)
+
+libstdc++ only declares std::sinf/std::cosf from GCC 14 on; the host path of
+the quaternion decoder used them, which breaks nvcc builds with older GCC.
+Use the global sinf/cosf instead (identical on MSVC).
+
+Found with tests/cuda_syntax/check.sh (clang, GCC 13 libstdc++).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FQ8NRumsv6W6VfYF3azujp
+---
+ src/core/gaussians/gaussian_types.cuh | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/core/gaussians/gaussian_types.cuh b/src/core/gaussians/gaussian_types.cuh
+index 027a646..661c275 100644
+--- a/src/core/gaussians/gaussian_types.cuh
++++ b/src/core/gaussians/gaussian_types.cuh
+@@ -227,8 +227,8 @@ glm::vec4 quat_iem(const glm::vec3 v)
+ 	// host path
+ 	float t = 1.0f / std::sqrt(d + M_EPS);
+ 	float a = HALF_PI * t * d;
+-	float s = std::sinf(a);
+-	float c = std::cosf(a);
++	float s = sinf(a); // [gps-dof] std::sinf is missing from libstdc++ < 14
++	float c = cosf(a);
+ #endif
+ 	float k = s * t;
+ 	return glm::vec4(k * v, c);
+-- 
+2.43.0
+

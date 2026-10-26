@@ -1,0 +1,248 @@
+From 5b205b464b620ba9545936ccdfd680b4bf3035e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 25 Oct 2026 23:26:55 -0700
+Subject: [PATCH 2/4] gps-dof: viewer controls (camera effects tab, right-click
+ focus, motion)
+
+* ImGui tab "Camera Effects": aperture, focus distance, CoC clamp, camera /
+  object motion blur, scaled-cutoff toggle, per-stage timings
+* right-click (mouse unlocked) sets the focus distance to the median view
+  depth of a 5x5 window (RenderServer::pick_view_depth)
+* camera motion blur: shutter-open pose = lerp/slerp towards the previous
+  frame's pose by the shutter fraction
+* object motion: offset(t) = amplitude * sin(2 pi f t), exposure in seconds;
+  accumulation restarts every frame while animating
+
+Not yet compiled (no GPU in the authoring environment).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FQ8NRumsv6W6VfYF3azujp
+---
+ src/core/menu.cpp                    | 46 ++++++++++++++++++++
+ src/core/rendering/render_server.cu  | 32 ++++++++++++++
+ src/core/rendering/render_server.cuh |  5 +++
+ src/main.cu                          | 64 ++++++++++++++++++++++++++++
+ 4 files changed, 147 insertions(+)
+
+diff --git a/src/core/menu.cpp b/src/core/menu.cpp
+index 1c89bb8..cebc82a 100644
+--- a/src/core/menu.cpp
++++ b/src/core/menu.cpp
+@@ -127,6 +127,52 @@ void Menu::render(RenderSettings& settings) {
+             ImGui::EndTabItem();
+         }
+ 
++        // [gps-dof] depth of field and motion blur
++        if (ImGui::BeginTabItem("Camera Effects")) {
++            CameraEffectsSettings& fx = settings.camera_effects;
++            bool changed = false;
++
++            changed |= ImGui::Checkbox("Depth of field (thin lens)", &fx.dof_enabled);
++            if (fx.dof_enabled) {
++                changed |= ImGui::SliderFloat("Aperture radius", &fx.aperture_radius, 1e-4f, 2.0f, "%.4f", ImGuiSliderFlags_Logarithmic);
++                changed |= ImGui::SliderFloat("Focus distance", &fx.focus_distance, 0.05f, 2000.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
++                changed |= ImGui::SliderFloat("Max CoC radius (px)", &fx.coc_max_px, 0.0f, 256.0f, "%.1f");
++                ImGui::TextDisabled("Esc unlocks the mouse; right-click the image to focus there.");
++            }
++
++            ImGui::Separator();
++            changed |= ImGui::Checkbox("Camera motion blur", &fx.camera_motion_blur);
++            if (fx.camera_motion_blur) {
++                changed |= ImGui::SliderFloat("Shutter fraction", &fx.shutter_fraction, 0.0f, 1.0f, "%.2f");
++                ImGui::TextDisabled("Exposure covers this fraction of the last frame's camera motion.");
++            }
++
++            changed |= ImGui::Checkbox("Object motion blur", &fx.object_motion_enabled);
++            if (fx.object_motion_enabled) {
++                changed |= ImGui::DragFloat3("Moving AABB min", glm::value_ptr(fx.object_aabb_min), 0.05f);
++                changed |= ImGui::DragFloat3("Moving AABB max", glm::value_ptr(fx.object_aabb_max), 0.05f);
++                changed |= ImGui::DragFloat3("Amplitude (world)", glm::value_ptr(fx.object_motion_amplitude), 0.01f);
++                changed |= ImGui::SliderFloat("Frequency (Hz)", &fx.object_motion_frequency, 0.0f, 4.0f, "%.2f");
++                changed |= ImGui::SliderFloat("Exposure (s)", &fx.object_shutter_time, 0.0f, 0.25f, "%.3f");
++                changed |= ImGui::Checkbox("Animate", &fx.object_motion_animate);
++                ImGui::TextDisabled("Hierarchical culling is bypassed while objects move.");
++            }
++            if (fx.camera_motion_blur || fx.object_motion_enabled) {
++                changed |= ImGui::SliderFloat("Max motion length (px)", &fx.motion_max_px, 0.0f, 1024.0f, "%.0f");
++            }
++
++            ImGui::Separator();
++            changed |= ImGui::Checkbox("Scale 1/255 cutoff with blur (unbiased)", &fx.scale_alpha_cutoff);
++            ImGui::Checkbox("Profile stages", &settings.profile_stages);
++            if (settings.profile_stages) {
++                ImGui::Text("preprocess %.2f | distribute %.2f | splat %.2f | resolve %.2f ms",
++                    settings.statistics->preprocessMs, settings.statistics->distributeMs,
++                    settings.statistics->splatMs, settings.statistics->resolveMs);
++            }
++            if (changed) settings.reset_accumulation = true;
++            ImGui::EndTabItem();
++        }
++
+         if (ImGui::BeginTabItem("Scene")) {
+             ImGui::Checkbox("Enable Grid", &settings.grid_enabled);
+             ImGui::ColorEdit3("Background Color", glm::value_ptr(settings.backgroundColor));
+diff --git a/src/core/rendering/render_server.cu b/src/core/rendering/render_server.cu
+index 6429d3b..c3898d1 100644
+--- a/src/core/rendering/render_server.cu
++++ b/src/core/rendering/render_server.cu
+@@ -18,6 +18,7 @@
+ #include <string>
+ #include <ctime>
+ #include <iomanip>
++#include <algorithm>
+ 
+ RenderServer::RenderServer(const RenderSettings& settings)
+ 	: d_image(nullptr) {
+@@ -86,6 +87,7 @@ __global__ void write_constant_rgb(unsigned char* __restrict__ image,
+ void RenderServer::renderFrame(RenderSettings& settings) {
+ 	int a = settings.frame % 2;
+ 	int b = 1 - a;
++	lastDepthIndex = b; // [gps-dof]
+ 
+ 	for (RenderPass* pass : renderPasses) {
+ 		if (!pass || !pass->enabled) continue;
+@@ -237,6 +239,36 @@ void RenderServer::export_pfm_from_buffer(
+ }
+ 
+ 
++float RenderServer::pick_view_depth(int x, int y, const RenderSettings& settings) const {
++	// [gps-dof] processImageBuffer stores the NDC depth A + B / z_view (z_view < 0) of the nearest point.
++	const int W = settings.resolution.x;
++	const int H = settings.resolution.y;
++	const float n = settings.near_view_plane;
++	const float f = settings.far_view_plane;
++	const float A = (f + n) / (f - n);
++	const float B = 2.0f * f * n / (f - n);
++	const int R = 2;
++	std::vector<float> vals;
++	for (int yy = y - R; yy <= y + R; ++yy) {
++		if (yy < 0 || yy >= H) continue;
++		const int x0 = std::max(x - R, 0);
++		const int x1 = std::min(x + R, W - 1);
++		if (x1 < x0) continue;
++		std::vector<float> row(x1 - x0 + 1);
++		ERRCHECK(cudaMemcpy(row.data(), d_depthBuffer[lastDepthIndex] + static_cast<size_t>(yy) * W + x0,
++			row.size() * sizeof(float), cudaMemcpyDeviceToHost));
++		for (float z_ndc : row) {
++			const float denom = z_ndc - A;
++			if (std::fabs(denom) < 1e-12f) continue;
++			const float dist = -B / denom;
++			if (dist > n && dist < 0.99f * f) vals.push_back(dist);
++		}
++	}
++	if (vals.empty()) return -1.0f;
++	std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
++	return vals[vals.size() / 2];
++}
++
+ GLuint RenderServer::get_pbo() const {
+ 	return pbo;
+ }
+diff --git a/src/core/rendering/render_server.cuh b/src/core/rendering/render_server.cuh
+index e514f39..33b241b 100644
+--- a/src/core/rendering/render_server.cuh
++++ b/src/core/rendering/render_server.cuh
+@@ -21,6 +21,10 @@ public:
+ 
+     int get_num_progressive_frames() const { return numProgressiveFrames; }
+ 
++    // [gps-dof] median view distance in a 5x5 window around output pixel (x, y) of the
++    // last rendered frame (y = 0 is the bottom row); returns -1 if only background was hit.
++    float pick_view_depth(int x, int y, const RenderSettings& settings) const;
++
+ private:
+     unsigned char* d_image;
+     std::vector<RenderPass*> renderPasses;
+@@ -31,6 +35,7 @@ private:
+ 
+     glm::vec3* d_colorBuffer[2];
+     float* d_depthBuffer[2];
++    int lastDepthIndex = 0; // [gps-dof] depth buffer written by the last frame
+ 
+     GLuint pbo;
+     cudaGraphicsResource* cudaPBOResource = nullptr;
+diff --git a/src/main.cu b/src/main.cu
+index ac5d9d0..a1cb403 100644
+--- a/src/main.cu
++++ b/src/main.cu
+@@ -156,6 +156,46 @@ void render(RenderSettings& settings) {
+ 		settings.frustumPlanes = settings.camera.getFrustumPlanesFromViewMatrix(settings.fovy, settings.cameraViewMatrix,
+ 			aspect, settings.near_view_plane, settings.far_view_plane);
+ 
++		// [gps-dof] resolve the per-frame camera-effect state (shutter-open camera, object offsets)
++		{
++			static double effects_time = 0.0;
++			static bool has_prev_pose = false;
++			static glm::vec3 prev_pos{ 0.0f };
++			static glm::quat prev_rot{ 1.0f, 0.0f, 0.0f, 0.0f };
++			CameraEffectsSettings& fx = settings.camera_effects;
++			effects_time += deltaTime;
++
++			const glm::vec3 cur_pos = settings.camera.getTransform().getPosition();
++			const glm::quat cur_rot = settings.camera.getTransform().getRotation();
++			if (fx.camera_motion_blur && has_prev_pose) {
++				// exposure = [t - s * dt, t]: open pose interpolated towards the previous frame's pose
++				const float s = glm::clamp(fx.shutter_fraction, 0.0f, 1.0f);
++				const glm::vec3 p_open = glm::mix(cur_pos, prev_pos, s);
++				const glm::quat r_open = glm::slerp(cur_rot, prev_rot, s);
++				const glm::mat4 model_open = glm::translate(glm::mat4(1.0f), p_open) * glm::mat4_cast(r_open);
++				const glm::mat4 view_open = glm::scale(glm::mat4(1.0f), glm::vec3(1.0f, -1.0f, -1.0f))
++					* glm::affineInverse(model_open) * settings.sceneMatrix;
++				fx.vp_open = settings.cameraProjectionMatrix * view_open;
++				fx.vp_open_valid = true;
++			}
++			else {
++				fx.vp_open_valid = false;
++			}
++			prev_pos = cur_pos;
++			prev_rot = cur_rot;
++			has_prev_pose = true;
++
++			if (fx.object_motion_enabled && fx.object_motion_animate) {
++				const double two_pi = 6.283185307179586;
++				auto offset = [&](double t) {
++					return fx.object_motion_amplitude * static_cast<float>(std::sin(two_pi * fx.object_motion_frequency * t));
++				};
++				fx.object_offset_close = offset(effects_time);
++				fx.object_offset_open = offset(effects_time - fx.object_shutter_time);
++				settings.cameraMoved = true; // the scene changes every frame: restart accumulation
++			}
++		}
++
+ 		settings.frame++;
+ 		settings.copyToGPU();
+ 
+@@ -173,6 +213,30 @@ void render(RenderSettings& settings) {
+ 		auto time_after_render = std::chrono::high_resolution_clock::now();
+ 		float render_delta_time = std::chrono::duration<float>(time_after_render - time_before_render).count();
+ 
++		// [gps-dof] right-click to focus (mouse unlocked with Esc, cursor not over the GUI)
++		{
++			static bool rmb_was_down = false;
++			GLFWwindow* glfw_window = window.getGLFWWindow();
++			const bool rmb = glfwGetMouseButton(glfw_window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
++			const bool gui_wants_mouse = ImGui::GetCurrentContext() != nullptr && ImGui::GetIO().WantCaptureMouse;
++			if (rmb && !rmb_was_down && !window.isMouseLocked() && !gui_wants_mouse) {
++				double cx = 0.0, cy = 0.0;
++				int ww = 1, wh = 1;
++				glfwGetCursorPos(glfw_window, &cx, &cy);
++				glfwGetWindowSize(glfw_window, &ww, &wh);
++				const int px = static_cast<int>(cx / glm::max(ww, 1) * settings.resolution.x);
++				const int py = settings.resolution.y - 1 - static_cast<int>(cy / glm::max(wh, 1) * settings.resolution.y);
++				const float d = renderServer.pick_view_depth(px, py, settings);
++				if (d > 0.0f) {
++					settings.camera_effects.focus_distance = d;
++					settings.camera_effects.dof_enabled = true;
++					settings.reset_accumulation = true;
++					std::cout << "[gps-dof] focus distance set to " << d << std::endl;
++				}
++			}
++			rmb_was_down = rmb;
++		}
++
+ 		settings.previousViewProjectionMatrix = settings.cameraProjectionMatrix * settings.cameraViewMatrix;
+ 
+ 		window.drawPixelBufferFromPBO(renderServer.get_pbo());
+-- 
+2.43.0
+
