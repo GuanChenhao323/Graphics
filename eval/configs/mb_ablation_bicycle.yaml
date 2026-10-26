@@ -1,0 +1,31 @@
+# Motion blur (camera, object) and the GPS ablations that do not depend on the DoF scheme
+# (2026-10-26: the DoF approach is under review, see docs/daily/2026-10-26.md).
+# One reference set for all variants. DoF+MB (mb_bicycle.yaml) and the DoF ablations
+# (ablation_bicycle.yaml) wait for that decision.
+name: mb_ablation_bicycle
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: [0, 50, 100]
+resources: {gps_gb: 10, ref_gb: 8}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [4, 16, 64]
+  warmup_frames: 4
+  occlusion_culling: false
+  hierarchical_culling: true
+reference: {samples: 128, checkpoints: [32, 128]}
+effects:
+  - {name: pinhole}
+  - name: mbcam16
+    motion: {camera_shift_px: 16}
+  - name: mbcam48
+    motion: {camera_shift_px: 48}
+  - name: mbobj32
+    motion: {object: {auto_center: true, half_size_frac: 0.15, shift_px: 32}}
+variants:
+  - {name: ours}
+  - {name: fixedcut, scale_alpha_cutoff: false}   # GPS's fixed 1/255 cutoff
+  - {name: occl, occlusion_culling: true}         # occlusion culling under blur
+  - {name: mbmax16, motion_max_px: 16}            # screen-motion clamp
+  - {name: k1, reduce_point_count: false}         # K = 1 (one point per thread)
+  - {name: ss1, supersampling_factor: 1}

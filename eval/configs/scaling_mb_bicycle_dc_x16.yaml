@@ -1,0 +1,25 @@
+# Scaling without DoF: frame time of pinhole vs camera motion blur on bicycle_dc_x16. GPS only:
+#   python eval/run_eval.py eval/configs/scaling_mb_bicycle_dc_x16.yaml --steps jobs,gps
+#   python eval/plots.py scaling runs/scaling_mb_* --out results/scaling_mb
+# bicycle_dc_xN = bicycle tiled N times with degree-0 colour only (eval/tools/replicate_scene.py --drop-sh).
+name: scaling_mb_bicycle_dc_x16
+scene: {model_path: data/synthetic/bicycle_dc_x16, width: 1920}
+cameras: {every: 25, max: 8}
+resources: {gps_gb: 55}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [32]
+  warmup_frames: 8
+  occlusion_culling: true
+  hierarchical_culling: true
+reference: {samples: 1}
+effects:
+  - {name: pinhole}
+  - name: mbcam16
+    motion: {camera_shift_px: 16}
+  - name: mbcam48
+    motion: {camera_shift_px: 48}
+variants:
+  - {name: ours}
+  - {name: noocc, occlusion_culling: false}
