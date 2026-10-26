@@ -22,6 +22,7 @@ which GPS's unchanged Poisson opacity correction then renders without bias in op
 | Motion blur (camera, object) | speed PASS (0.95–1.03× pinhole); quality 26.5 / 22.8 dB (camera 16 / 48 px), 33.2 dB (object) — same stacked-opacity bias as DoF, stronger. A **shared shutter sample per frame** (emulated with plain GPS) reaches 35–38 dB at 64 frames | `results/mb_ablation/` |
 | Ablations (no DoF) | scaled cutoff keeps brightness (fixed 1/255: 8× darker bias); K=1 2× slower; occlusion culling slower on A100 | `results/mb_ablation/summary.md` |
 | Scaling (pinhole vs motion blur) | 2.5 M – 98 M Gaussians: 5.3 → 13.6 ms (A100, 1080p, 2×2 SS), motion blur ≤ +7 % | `results/scaling_mb/` |
+| Shared-sample estimator (one lens/shutter sample per frame, plain GPS + patch 0006) | 64 frames: 36.0–36.5 dB for every DoF / camera-MB setting (current scheme 22.8–31.6 dB); strong ghosting at 4 frames — motivates a stratified hybrid, see daily notes Sec. 17 | `results/shared_sample/`, `eval/tools/shared_sample.py` |
 | DoF+MB, DoF ablations, baselines | waiting for the DoF-scheme decision | `eval/configs/` |
 
 T3 in one paragraph: our method conserves opacity mass (0.980–0.997 of the analytic
