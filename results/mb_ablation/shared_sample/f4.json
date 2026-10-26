@@ -1,0 +1,17 @@
+{
+ "mb_ablation_bicycle_c000_mbcam16": {
+  "frames": 4,
+  "psnr_shared_sample": 24.510638468372324,
+  "psnr_current_gps": 22.208701932964843
+ },
+ "mb_ablation_bicycle_c000_mbcam48": {
+  "frames": 4,
+  "psnr_shared_sample": 23.974098516491313,
+  "psnr_current_gps": 19.271151967848393
+ },
+ "mb_ablation_bicycle_c050_mbobj32": {
+  "frames": 4,
+  "psnr_shared_sample": 23.911056983948576,
+  "psnr_current_gps": 23.1502537217226
+ }
+}
