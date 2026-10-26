@@ -153,17 +153,20 @@ class GsplatBackend:
 
         viewmats = torch.tensor(np.stack([v[0] for v in views]), device=self.device, dtype=torch.float32)
         Ks = torch.tensor(np.stack([v[1] for v in views]), device=self.device, dtype=torch.float32)
-        bg = torch.tensor(background, device=self.device, dtype=torch.float32).expand(len(views), 3)
+        bg = torch.tensor(background, device=self.device, dtype=torch.float32)
         m = self.means if means is None else torch.as_tensor(means, device=self.device, dtype=torch.float32)
         with torch.no_grad():
-            colors, _, _ = rasterization(
+            # background composited here (= gsplat's T_final * bg): gsplat 1.5.3 rejects
+            # `backgrounds` in packed mode (image_dims is () for packed means2d)
+            colors, alphas, _ = rasterization(
                 m, self.quats, self.scales, self.opacities, self.sh,
                 viewmats, Ks, width, height,
                 sh_degree=self.scene.sh_degree,
                 near_plane=NEAR_PLANE, far_plane=FAR_PLANE,
-                backgrounds=bg, render_mode="RGB",
+                render_mode="RGB",
                 eps2d=0.3, rasterize_mode="classic",
             )
+            colors = colors + (1.0 - alphas) * bg
         return colors.float().cpu().numpy()
 
 
