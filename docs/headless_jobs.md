@@ -39,6 +39,7 @@ fine too.
       "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
       "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional (default 2 since 0008)
       "frame_sampler": "ld_fixed_jitter",       // patch 0008: "ld_fixed_jitter" (default) | "ld" | "random" (= 0007); optional
+      "interleave_compaction": true,            // patch 0009: warp-compacted R >= 2 splat (default) | false = 0008 loop; optional
       "reference": {"samples": 256}             // used by render_reference.py only
     }
   ]
@@ -108,6 +109,11 @@ Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's fiel
   - `ld_fixed_jitter` (default): `ld`, but the within-cell lens jitter is fixed for the run (second splitmix64 stream with state `uint64(ox · 2^53)`), so the lens samples of a class form a shifted R2 sequence over frames. With plain `ld` the per-frame jitter keeps the lens samples i.i.d. across frames, so only the shutter dimension gains (`docs/math.md` Sec. 11.7).
 - Report fields added: `frame_sampler`, `frame_index` (per averaged frame, next to `frame_seeds`), `run_seed` (= `uint32(seed)`), `run_offsets` (`[ox, oy, u_run]`, doubles that round-trip exactly through the JSON); `effects` and `run_summary.json` also carry `frame_sampler`. `prototype/interleave.py::make_samples(R, aperture, frame_seeds[k], frame_index[k], run_offsets, frame_sampler)` replays every averaged frame bit for bit.
 - The viewer uses `f = settings.frame` and run offsets from a seed drawn at start-up (printed; `--sampler-seed N` fixes it).
+
+## Patch 0009 fields
+
+- `"interleave_compaction": true | false` — default `true` (`--no-interleave-compaction` or `--interleave-compaction 0` sets the default for all jobs). `true` runs the warp-compacted R ≥ 2 splat kernel, `false` patch 0008's per-lane accept loop. Both produce the same splats (same draws, classes, pixels, depths and colours; only the order of the atomics differs), so with the default unbiased splatting (`atomicMin`) the PFMs should be bit-identical; the switch exists for A/B timing. Ignored for R = 1, `moment` and pinhole jobs.
+- Report fields added: `interleave_compaction` (the setting) and `compacted_kernel` (true iff the compacted kernel ran: interleaved, an effect on, R ≥ 2, compaction on); `effects` and `run_summary.json` also carry `interleave_compaction`.
 
 ## E8: gsplat timing jobs and the timing protocol
 

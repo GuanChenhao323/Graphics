@@ -1,0 +1,658 @@
+From 45b2f4233e3f85fc3ff1ab8c752cd779909b2b17 Mon Sep 17 00:00:00 2001
+From: GuanChenhao323 <chengu323@gmail.com>
+Date: Tue, 27 Oct 2026 01:10:30 -0700
+Subject: [PATCH 9/9] gps-dof: warp-cooperative interleaved splat
+
+R >= 2 interleaved splat kernels gain a COMPACT template parameter (default on,
+CameraEffectsSettings::interleave_compaction, --no-interleave-compaction,
+job "interleave_compaction"). Per batch of two xy draws per lane, the accepted
+(draw, class) pairs of the warp are compacted with popc + a shfl_up scan into a
+dense queue that all 32 lanes execute in rounds of 32: q0 is shuffled from the
+source lane, the source Gaussian's splat constants are staged once per thread in
+shared memory. Same splats as patch 0008 (same draws, class test, q_s, mu_s,
+bounds, 1/255, depth, colour); only the execution order changes. COMPACT = false
+is the patch-0008 kernel unchanged; R = 1 is never compacted.
+---
+ src/core/menu.cpp                             |   3 +
+ .../passes/gaussian_point_splatting.cu        | 307 +++++++++++++++++-
+ src/dof/camera_effects.cuh                    | 137 ++++++++
+ src/dof/headless_main.cu                      |  14 +-
+ src/parse_args.cuh                            |   9 +
+ 5 files changed, 464 insertions(+), 6 deletions(-)
+
+diff --git a/src/core/menu.cpp b/src/core/menu.cpp
+index d649a48..221d2ac 100644
+--- a/src/core/menu.cpp
++++ b/src/core/menu.cpp
+@@ -188,6 +188,9 @@ void Menu::render(RenderSettings& settings) {
+                     fx.frame_sampler = sampler_idx;
+                     changed = true;
+                 }
++                // [gps-dof 0009] A/B switch of the R >= 2 splat schedule (same image)
++                if (fx.interleave_R >= 2)
++                    changed |= ImGui::Checkbox("Warp-compacted splat (R >= 2)", &fx.interleave_compaction);
+                 if (fx.dof_enabled) ImGui::TextDisabled("Hierarchical culling is bypassed under interleaved DoF.");
+             }
+             else {
+diff --git a/src/core/rendering/passes/gaussian_point_splatting.cu b/src/core/rendering/passes/gaussian_point_splatting.cu
+index ef87eb7..4c15682 100644
+--- a/src/core/rendering/passes/gaussian_point_splatting.cu
++++ b/src/core/rendering/passes/gaussian_point_splatting.cu
+@@ -419,6 +419,232 @@ __device__ __forceinline__ void splatGaussianPointInterleaved(
+ 	}
+ }
+ 
++// [gps-dof 0009] Warp-cooperative compaction (docs/gps_notes.md, "Patch 0009"). The same (point,
++// class) splats as splatGaussianPointInterleaved above -- same draws in the same per-thread order,
++// same class test, same q_s / mu_s / bounds / 1/255 / depth / colour -- executed in a different
++// order: per batch of B = GPSDOF_COMPACT_BATCH draws per lane,
++//   Phase A (per lane):  draw xy (pcg2d stream unchanged), q0 = base + L xy, class test -> hit mask
++//                        (bit b * R^2 + s, one register);
++//   Phase B (warp):      popc + inclusive __shfl_up_sync scan of the per-lane hit counts -> a dense
++//                        queue of H <= 32 B R^2 hits; rounds r = 0, 32, ... < H: lane l executes hit
++//                        r + l for its source lane (5-probe search over the scan), fetching q0 of the
++//                        source's draw by __shfl_sync and the source Gaussian's splat constants from
++//                        the warp's row block of the shared staging array (written once per thread).
++// All 32 lanes execute every round except the last one; lanes without a Gaussian (idx >= numPoints,
++// culled, failed transform) have an empty mask but still work as consumers. Must be called by all
++// 32 lanes of the warp (no lane may have returned): every loop bound is warp-uniform (T = numPasses K,
++// H from the scan) and every __shfl_sync / __syncwarp uses the full mask outside divergent code.
++// Requires blockDim.x <= GPSDOF_COMPACT_MAX_BLOCK and a multiple of 32 (host dispatch).
++template<int R, bool MOTION, bool DOF>
++__device__ __forceinline__ void splatGaussianPointInterleavedCompact(
++	uint32_t* __restrict__ s_stage,
++	const bool valid,
++	const uint64_t color,
++	const float opacity,
++	uint64_t* __restrict__ imageBuffer,
++	uint2& seed,
++	const glm::vec2& p_close,
++	const glm::vec2& p_open,
++	const float depth_close,
++	const float depth_open,
++	const glm::vec3& cov2d,
++	const float det,
++	const int up_width,
++	const int up_height,
++	const int numPasses,
++	const float near_plane,
++	const float far_plane,
++	const bool use_unbiased_2d_splatting,
++	const int K,
++	const CameraEffectsParams& camFx
++) {
++	static_assert(R == 2 || R == 4, "compaction is for R = 2 and R = 4 (R = 1 has a single candidate)");
++	static_assert(MOTION || DOF, "without motion the interleaved path needs DoF");
++	static_assert(DEPTH_SHIFT >= 32, "the staged depth word keeps only the high 32 bits");
++	constexpr int N = R * R;
++	constexpr int B = GPSDOF_COMPACT_BATCH;
++	static_assert(B == 1 || B == 2, "GPSDOF_COMPACT_BATCH must be 1 or 2");
++	constexpr int BITS = N * B;                 // hit-mask width: 4, 8, 16 or 32
++	constexpr bool PACK = BITS <= 16;           // (excl, mask) in one shuffle word
++	constexpr int CLASS_TEST_UNROLL = (MOTION && DOF && R == 4) ? 1 : N; // as patch 0008
++	using ST = GpsDof::CompactStage<MOTION>;
++	constexpr unsigned FULL = 0xffffffffu;
++	const int lane = static_cast<int>(threadIdx.x & 31u);
++
++	// Phase-A constants (registers), as in patch 0008
++	const float c0 = __fsqrt_rn(cov2d.x);
++	const float c1 = cov2d.y / c0;
++	const float c2 = __fsqrt_rn(cov2d.z - c1 * c1);
++	const float g_max = GpsDof::defocus_g_max(camFx);
++	const float inv_zf = 1.0f / camFx.focus_distance;
++	const glm::vec2 base = MOTION ? p_open : p_close;
++	const glm::vec2 motion = MOTION ? p_close - p_open : glm::vec2(0.0f);
++	const float dz = MOTION ? depth_close - depth_open : 0.0f;
++	const float g = (!MOTION && DOF) ? GpsDof::defocus_g(inv_zf, depth_close, g_max) : 0.0f;
++
++	// splat-only constants: computed exactly as in patch 0008, staged once, dead in registers afterwards
++	if (valid) {
++		uint32_t* const st = s_stage + threadIdx.x * ST::STRIDE;
++		const glm::vec3 conic = CudaMath::conic(glm::vec3{ cov2d.x, cov2d.y, cov2d.z }, 1.0f / det);
++		const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
++			ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++		st[ST::BASE_X] = GpsDof::stage_word(base.x);
++		st[ST::BASE_Y] = GpsDof::stage_word(base.y);
++		if constexpr (MOTION) {
++			st[ST::MOTION_X] = GpsDof::stage_word(motion.x);
++			st[ST::MOTION_Y] = GpsDof::stage_word(motion.y);
++			st[ST::Z_OPEN] = GpsDof::stage_word(depth_open);
++			st[ST::DZ] = GpsDof::stage_word(dz);
++		}
++		else {
++			st[ST::G] = GpsDof::stage_word(g);
++			const uint64_t depth_bits_close = CudaMath::convert_view_depth(depth_close, near_plane, far_plane) << DEPTH_SHIFT;
++			st[ST::DEPTH_HI] = static_cast<uint32_t>(depth_bits_close >> 32); // low 32 bits are zero (DEPTH_SHIFT >= 32)
++		}
++		st[ST::EXT_X] = GpsDof::stage_word(ext.x);
++		st[ST::EXT_Y] = GpsDof::stage_word(ext.y);
++		st[ST::CONIC_X] = GpsDof::stage_word(conic.x);
++		st[ST::CONIC_Y] = GpsDof::stage_word(conic.y);
++		st[ST::CONIC_Z] = GpsDof::stage_word(conic.z);
++		st[ST::OPACITY] = GpsDof::stage_word(opacity);
++		st[ST::COLOR_LO] = static_cast<uint32_t>(color);
++		st[ST::COLOR_HI] = static_cast<uint32_t>(color >> 32);
++	}
++	__syncwarp(FULL); // staging visible to the warp; all lanes arrive (no lane has returned)
++	const uint32_t* const warp_stage = s_stage + (threadIdx.x & ~31u) * ST::STRIDE;
++
++	// point b moved by the offset of class s for the Gaussian with parameters (g_, motion_, z_open_, dz_)
++	auto class_point = [&](const int s, const glm::vec2& b, const float g_, const glm::vec2& motion_,
++		const float z_open_, const float dz_) {
++		return GpsDof::class_point<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++			c_interleaveSamples.shutter[s], b, g_, motion_, z_open_, dz_, inv_zf, g_max);
++	};
++
++	// Phase A for one draw: the next xy of this thread's pcg2d stream, q0, class-test mask (patch 0008 code)
++	auto draw = [&](uint32_t& accepted) {
++		float2 u = Random::pcg2d(seed);
++		float2 xy;
++		if (use_unbiased_2d_splatting) {
++			xy = Random::correctedBoxMuller(u.x, u.y, opacity);
++		}
++		else {
++			xy = Random::boxMuller(u.x, u.y);
++		}
++		const glm::vec2 q0(base.x + c0 * xy.x, base.y + c1 * xy.x + c2 * xy.y);
++		accepted = 0u;
++#pragma unroll (CLASS_TEST_UNROLL)
++		for (int s = 0; s < N; ++s) {
++			const glm::vec2 q = class_point(s, q0, g, motion, depth_open, dz);
++			const int cls = GpsDof::class_of_pow2<R>(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y));
++			accepted |= (cls == s ? 1u : 0u) << s;
++		}
++		return q0;
++	};
++
++	const int T = numPasses * K; // draws per thread (num_points = 1 per splat thread), warp-uniform
++	for (int p = 0; p < T; p += B) {
++		// ---- Phase A ----
++		uint32_t mask = 0u;
++		glm::vec2 qa(0.0f), qb(0.0f);
++		if (valid) {
++			uint32_t m;
++			qa = draw(m);
++			mask = m;
++			if constexpr (B == 2) {
++				if (p + 1 < T) {
++					qb = draw(m);
++					mask |= m << N;
++				}
++			}
++		}
++
++		// ---- Phase B: warp queue ----
++		const int cnt = GpsDof::popc32(mask);
++		int incl = cnt;
++#pragma unroll
++		for (int d = 1; d < 32; d <<= 1) {
++			const int v = __shfl_up_sync(FULL, incl, d);
++			if (lane >= d) incl += v;
++		}
++		const int excl = incl - cnt;
++		const int total = __shfl_sync(FULL, incl, 31); // warp-uniform
++		uint32_t packed = mask;
++		if constexpr (PACK) packed = GpsDof::compact_pack<BITS>(excl, mask);
++
++		for (int r = 0; r < total; r += 32) { // warp-uniform trip count
++			const int j = r + lane;
++			// converged: every lane runs the probes and the fetches, also past the end of the queue
++			const int src = GpsDof::compact_source_lane(j, [&](const int l) { return __shfl_sync(FULL, incl, l); });
++			const uint32_t pk = __shfl_sync(FULL, packed, src);
++			int excl_src;
++			uint32_t mask_src;
++			if constexpr (PACK) {
++				GpsDof::compact_unpack<BITS>(pk, excl_src, mask_src);
++			}
++			else {
++				mask_src = pk;
++				excl_src = __shfl_sync(FULL, excl, src);
++			}
++			// (draw, class) of hit j; meaningless (but in range) for j >= total
++			const int bit = GpsDof::nth_set_bit<BITS>(mask_src, j - excl_src);
++			const int slot = bit / N;    // which draw of the batch
++			const int s = bit & (N - 1); // class
++			glm::vec2 q0(__shfl_sync(FULL, qa.x, src), __shfl_sync(FULL, qa.y, src));
++			if constexpr (B == 2) {
++				const glm::vec2 q0b(__shfl_sync(FULL, qb.x, src), __shfl_sync(FULL, qb.y, src));
++				if (slot != 0) q0 = q0b;
++			}
++			if (j >= total) continue; // tail of the last round; no collectives below this point
++			const int pass = (p + slot) / K;
++
++			// the source Gaussian's constants
++			const uint32_t* const st = warp_stage + src * ST::STRIDE;
++			const glm::vec2 b(GpsDof::stage_float(st[ST::BASE_X]), GpsDof::stage_float(st[ST::BASE_Y]));
++			float g_s = 0.0f, z_open_s = 0.0f, dz_s = 0.0f;
++			glm::vec2 motion_s(0.0f);
++			if constexpr (MOTION) {
++				motion_s = glm::vec2(GpsDof::stage_float(st[ST::MOTION_X]), GpsDof::stage_float(st[ST::MOTION_Y]));
++				z_open_s = GpsDof::stage_float(st[ST::Z_OPEN]);
++				dz_s = GpsDof::stage_float(st[ST::DZ]);
++			}
++			else {
++				g_s = GpsDof::stage_float(st[ST::G]);
++			}
++
++			// the splat body of patch 0008's accept loop for (source draw, class s)
++			const glm::vec2 q = class_point(s, q0, g_s, motion_s, z_open_s, dz_s); // bit-identical to the source's class test
++			const int x = GpsDof::floor_to_int(q.x);
++			const int y = GpsDof::floor_to_int(q.y);
++			const glm::vec2 m = class_point(s, b, g_s, motion_s, z_open_s, dz_s);
++			const glm::vec2 ext(GpsDof::stage_float(st[ST::EXT_X]), GpsDof::stage_float(st[ST::EXT_Y]));
++			glm::ivec2 bmin, bmax;
++			if (!GpsDof::tile_bounds(m - ext, m + ext, up_width, up_height, bmin, bmax)) continue;
++			if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) continue;
++			const glm::vec3 conic(GpsDof::stage_float(st[ST::CONIC_X]), GpsDof::stage_float(st[ST::CONIC_Y]),
++				GpsDof::stage_float(st[ST::CONIC_Z]));
++			const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
++			const float alpha = GpsDof::stage_float(st[ST::OPACITY]) * CudaMath::gaussian_value(conic, delta);
++			if (alpha < GPSDOF_ALPHA_CUTOFF) continue; // pinhole cutoff, as in splat_at
++			uint64_t depth_bits;
++			if constexpr (MOTION)
++				depth_bits = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[s], z_open_s, dz_s),
++					near_plane, far_plane) << DEPTH_SHIFT;
++			else
++				depth_bits = static_cast<uint64_t>(st[ST::DEPTH_HI]) << 32;
++			const uint64_t color_s = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
++			const int index = posToMemory(x, y, pass, numPasses, up_width, up_height);
++			if (imageBuffer[index] <= depth_bits) continue;
++			if (use_unbiased_2d_splatting) {
++				atomicMin(reinterpret_cast<unsigned long long*>(&imageBuffer[index]),
++					static_cast<unsigned long long>(depth_bits | color_s));
++			}
++			else {
++				atomicAddColor(&imageBuffer[index], depth_bits | color_s, true);
++			}
++		}
++	}
++}
++
+ // --------------------------------------
+ // Preprocess kernel and wrapper
+ // --------------------------------------
+@@ -753,7 +979,10 @@ __global__ void splatGaussianPointsKernel(
+ // MOTION = camera or object motion blur this frame (non-moving Gaussians then have
+ // p_open == p_close and dz == 0, which reproduces the static class means exactly). Without
+ // DoF (motion blur only) the lens table is zero and the DOF = false body skips g(z_s).
+-template<int R, bool MOTION>
++// [gps-dof 0009] COMPACT = true (R = 2, 4; default, interleave_compaction): warp-cooperative
++// compaction of the accepted (sample, class) pairs, see splatGaussianPointInterleavedCompact.
++// COMPACT = false is the patch-0008 kernel unchanged (A/B switch; always used for R = 1).
++template<int R, bool MOTION, bool COMPACT>
+ __global__ void splatGaussianPointsKernelInterleaved(
+ 	const GPUGaussianScene scene,
+ 	const uint32_t* __restrict__ d_gaussian_indices,
+@@ -775,6 +1004,55 @@ __global__ void splatGaussianPointsKernelInterleaved(
+ 	const int supersampling_factor,
+ 	const CameraEffectsParams camFx
+ ) {
++	static_assert(!COMPACT || R > 1, "R = 1 has no class divergence and is never compacted");
++	if constexpr (COMPACT) {
++		// [gps-dof 0009] no early return: all 32 lanes take part in the warp collectives. Lanes without a
++		// Gaussian (idx >= numPoints in the last warp, or the transform rejects it) only consume hits.
++		__shared__ uint32_t s_stage[GPSDOF_COMPACT_MAX_BLOCK * GpsDof::CompactStage<MOTION>::STRIDE];
++		const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++		const bool in_range = idx < numPoints;
++		uint2 seed = Random::makeSeed(idx, frame_seed);
++		const uint32_t g_i = in_range ? d_gaussian_indices[idx] : 0u;
++
++		GaussianGeometry gaussianGeometry;
++		glm::vec4 proj_mean;
++		glm::vec2 pixel_mean(0.0f);
++		glm::vec3 cov2d(1.0f, 0.0f, 1.0f);
++		glm::ivec2 p_min_bounds, p_max_bounds;
++		float det = 1.0f, view_z = -1.0f;
++		glm::vec2 p_open(0.0f);
++		float depth_open = 1.0f;
++		const bool valid = in_range && loadAndTransformGaussianInterleaved(
++			scene, g_i, vpMatrix, vMatrix, tan_fov, focal,
++			up_width, up_height, supersampling_factor, camFx,
++			gaussianGeometry, proj_mean, pixel_mean, cov2d,
++			p_min_bounds, p_max_bounds, det, view_z,
++			p_open, depth_open);
++		if (__ballot_sync(0xffffffffu, valid) == 0u) return; // the whole warp has nothing to splat (uniform)
++
++		uint64_t color = 0u;
++		float opacity = 0.0f;
++		if (valid) {
++			color = scene.get_color(g_i);
++			opacity = scene.get_opacity(g_i); // pinhole opacity
++		}
++		int K = supersampling_factor * supersampling_factor * POINTS_PER_KERNEL;
++		if (!reduce_point_count) K = 1;
++
++#define GPSDOF_SPLAT_ILC(DD) splatGaussianPointInterleavedCompact<R, MOTION, DD>(s_stage, valid, color, opacity, \
++			depthBuffer, seed, pixel_mean, p_open, -view_z, depth_open, cov2d, det, up_width, up_height, numPasses, \
++			near_plane, far_plane, use_unbiased_2d_splatting, K, camFx)
++		if constexpr (MOTION) {
++			if (camFx.dof_enabled) GPSDOF_SPLAT_ILC(true); // kernel-uniform branch
++			else GPSDOF_SPLAT_ILC(false);
++		}
++		else {
++			GPSDOF_SPLAT_ILC(true);
++		}
++#undef GPSDOF_SPLAT_ILC
++		return;
++	}
++	else {
+ 	int idx = blockIdx.x * blockDim.x + threadIdx.x;
+ 	if (idx >= numPoints) return;
+ 
+@@ -817,6 +1095,7 @@ __global__ void splatGaussianPointsKernelInterleaved(
+ 		GPSDOF_SPLAT_IL(true);
+ 	}
+ #undef GPSDOF_SPLAT_IL
++	} // COMPACT = false: patch 0008
+ }
+ 
+ static void launch_splatPointsKernel(GPUGaussianScene& scene,
+@@ -843,15 +1122,33 @@ static void launch_splatPointsKernel(GPUGaussianScene& scene,
+ 	// [gps-dof 0008] host-side dispatch: pinhole / moment = the patch-0006 kernel; interleaved =
+ 	// one kernel per (R, MOTION). Block sizes are queried per kernel (they differ in registers).
+ 	auto kernel = splatGaussianPointsKernel;
++	// [gps-dof 0009] R >= 2 with interleave_compaction (default): warp-compacted instances (COMPACT = true);
++	// otherwise the patch-0008 instances
++	const bool compact = interleaved && camFx.compaction && camFx.R >= 2;
+ 	if (interleaved) {
+ 		const bool motion = camFx.camera_motion_enabled || camFx.object_motion_enabled;
+ 		switch (camFx.R) {
+-		case 4: kernel = motion ? splatGaussianPointsKernelInterleaved<4, true> : splatGaussianPointsKernelInterleaved<4, false>; break;
+-		case 2: kernel = motion ? splatGaussianPointsKernelInterleaved<2, true> : splatGaussianPointsKernelInterleaved<2, false>; break;
+-		default: kernel = motion ? splatGaussianPointsKernelInterleaved<1, true> : splatGaussianPointsKernelInterleaved<1, false>; break;
++		case 4:
++			if (compact) kernel = motion ? splatGaussianPointsKernelInterleaved<4, true, true> : splatGaussianPointsKernelInterleaved<4, false, true>;
++			else kernel = motion ? splatGaussianPointsKernelInterleaved<4, true, false> : splatGaussianPointsKernelInterleaved<4, false, false>;
++			break;
++		case 2:
++			if (compact) kernel = motion ? splatGaussianPointsKernelInterleaved<2, true, true> : splatGaussianPointsKernelInterleaved<2, false, true>;
++			else kernel = motion ? splatGaussianPointsKernelInterleaved<2, true, false> : splatGaussianPointsKernelInterleaved<2, false, false>;
++			break;
++		default: kernel = motion ? splatGaussianPointsKernelInterleaved<1, true, false> : splatGaussianPointsKernelInterleaved<1, false, false>; break;
+ 		}
+ 	}
+-	const int blockSize = suggestBlockSize(kernel);
++	int blockSize = suggestBlockSize(kernel);
++	if (compact) {
++		// the shared staging array holds GPSDOF_COMPACT_MAX_BLOCK rows, and the warp collectives need full warps
++		int minGridSize = 0, bs = 0;
++		cudaOccupancyMaxPotentialBlockSize(&minGridSize, &bs, kernel, 0, GPSDOF_COMPACT_MAX_BLOCK);
++		blockSize = bs > 0 ? bs : GPSDOF_COMPACT_MAX_BLOCK;
++		blockSize = blockSize > GPSDOF_COMPACT_MAX_BLOCK ? GPSDOF_COMPACT_MAX_BLOCK : blockSize;
++		blockSize = (blockSize / 32) * 32;
++		if (blockSize < 32) blockSize = 32;
++	}
+ 	dim3 grid = makeGrid1D(numPoints, blockSize);
+ 
+ 	uint32_t* d_gaussianIndices = pointsWorkload->getIndices().device_data();
+diff --git a/src/dof/camera_effects.cuh b/src/dof/camera_effects.cuh
+index e08175c..17d0faa 100644
+--- a/src/dof/camera_effects.cuh
++++ b/src/dof/camera_effects.cuh
+@@ -37,6 +37,14 @@
+ //    frame index f, the within-cell lens jitter is fixed per run, and the shutter
+ //    strata share a golden-ratio phase in f (see make_samples_raw); "ld" redraws the
+ //    jitter per frame (shutter gain only), "random" reproduces patch 0007 bit for bit.
++//
++// Patch 0009 (docs/gps_notes.md, "Patch 0009"): warp-cooperative compaction of the
++// accepted (sample, class) pairs in the R >= 2 splat kernels (interleave_compaction,
++// default on). Only the execution order of the splats changes; the index helpers of
++// the schedule (popc32, nth_set_bit, compact_source_lane, compact_pack / _unpack) and
++// the shared-memory staging layout (CompactStage) live here so that
++// tests/cpp/test_camera_effects.cpp (mode "compaction") runs the same index math on a
++// host-emulated warp.
+ // ---------------------------------------------------------------------------
+ 
+ #if defined(__CUDACC__)
+@@ -47,6 +55,7 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>
+ #include <glm/glm.hpp>
+ 
+ #define GPSDOF_ALPHA_CUTOFF (1.0f / 255.0f)
+@@ -54,6 +63,8 @@
+ #define GPSDOF_SAMPLER_LD 0      // [0008] frame-indexed low-discrepancy CP shift / shutter phase, per-frame jitter
+ #define GPSDOF_SAMPLER_RANDOM 1  // [0008] independent per-frame CP shift / shutter jitter (= patch 0007)
+ #define GPSDOF_SAMPLER_LD_FIXED_JITTER 2  // [0008] "ld" with the within-cell lens jitter fixed per run (default)
++#define GPSDOF_COMPACT_BATCH 2       // [0009] xy draws per lane per warp compaction (1 or 2; see docs/gps_notes.md)
++#define GPSDOF_COMPACT_MAX_BLOCK 256 // [0009] block-size limit of the compacted kernels (static shared staging array)
+ 
+ // User-facing settings (stored in RenderSettings, edited by the GUI / CLI /
+ // headless job files). Lengths in world units, pixel sizes in *output* pixels.
+@@ -92,6 +103,10 @@ struct CameraEffectsSettings {
+ 	bool run_seed_fixed = false;      // viewer: true if --sampler-seed was given (else main.cu draws run_seed)
+ 	int frame_index = -1;             // f of the low-discrepancy sequence; < 0: use RenderSettings::frame (viewer)
+ 
++	// [patch 0009] warp-cooperative compaction of the accepted (sample, class) pairs in the R >= 2
++	// splat kernels (same splats, different execution order); false = patch 0008's per-lane loop (A/B)
++	bool interleave_compaction = true;
++
+ 	// ---- resolved every frame by the viewer / headless runner ----
+ 	bool vp_open_valid = false;
+ 	glm::mat4 vp_open = glm::mat4(1.0f);       // view-projection at shutter open (shutter close = current camera)
+@@ -125,6 +140,7 @@ struct CameraEffectsParams {
+ 	int interleaved;                  // 1: interleaved classes, 0: v1 moment matching
+ 	int R;                            // 1, 2 or 4; R*R classes
+ 	glm::vec2 lens_absmax;            // (max_s |a_s.x|, max_s |a_s.y|), for the union bounding box
++	int compaction;                   // [patch 0009] 1: warp-compacted R >= 2 kernels; read on the host only (dispatch)
+ };
+ 
+ // [patch 0008] Per-frame class table, POD so that it can live in __constant__ memory
+@@ -158,6 +174,7 @@ namespace GpsDof {
+ 		p.interleaved = 0;
+ 		p.R = 1;
+ 		p.lens_absmax = glm::vec2(0.0f);
++		p.compaction = 0;
+ 		return p;
+ 	}
+ 
+@@ -336,6 +353,7 @@ namespace GpsDof {
+ 		glm::vec2* lens_out = nullptr, float* shutter_out = nullptr) {
+ 		p.interleaved = s.interleaved ? 1 : 0;
+ 		p.R = clamp_interleave_R(s.interleave_R);
++		p.compaction = s.interleave_compaction ? 1 : 0;
+ 		const int n = p.R * p.R;
+ 		const float A = p.dof_enabled ? s.aperture_radius : 0.0f;
+ 		double off[3];
+@@ -549,4 +567,123 @@ namespace GpsDof {
+ 		hi = glm::max(p_open, p_close) + m + ext;
+ 	}
+ 
++	// ---------------- [patch 0009] warp-cooperative compaction: index math and staging layout ----------------
++	//
++	// Schedule of splatGaussianPointsKernelInterleaved<R >= 2, MOTION, COMPACT = true>
++	// (docs/gps_notes.md, "Patch 0009"), per batch of B = GPSDOF_COMPACT_BATCH xy draws per lane:
++	//   Phase A (per lane): draw xy, q0 = base + L xy, class test -> hit mask; bit (b * R^2 + s) means
++	//     "class s accepted for the b-th draw of the batch" (BITS = B R^2 <= 32 bits, one register).
++	//   Phase B (warp): cnt = popc32(mask), inclusive scan of cnt over the lanes (5 __shfl_up_sync),
++	//     total H = incl of lane 31 (warp-uniform). For r = 0, 32, ... < H, lane l takes hit j = r + l:
++	//     source lane = compact_source_lane(j, incl), rank = j - excl(source), bit =
++	//     nth_set_bit(mask(source), rank) -> (b, s); q0 of draw b comes from the source by
++	//     __shfl_sync, the source Gaussian's splat constants from the warp's shared staging
++	//     area (CompactStage). Hits are ordered lane-major, then by bit; the order is irrelevant.
++
++	GPSDOF_HD int popc32(const uint32_t v) {
++#if defined(__CUDA_ARCH__)
++		return __popc(v);
++#else
++		uint32_t x = v - ((v >> 1) & 0x55555555u);
++		x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
++		x = (x + (x >> 4)) & 0x0F0F0F0Fu;
++		return static_cast<int>((x * 0x01010101u) >> 24);
++#endif
++	}
++
++	// Position of the r-th (0-based) set bit of m, for 0 <= r < popc32(m) and m < 2^BITS.
++	// Branch-free halving: log2(BITS) steps of popc + compare + select.
++	template<int BITS>
++	GPSDOF_HD int nth_set_bit(uint32_t m, int r) {
++		static_assert(BITS == 2 || BITS == 4 || BITS == 8 || BITS == 16 || BITS == 32, "BITS must be a power of two in [2, 32]");
++		int pos = 0;
++#if defined(__CUDA_ARCH__)
++#pragma unroll
++#endif
++		for (int h = BITS / 2; h >= 1; h >>= 1) {
++			const int c = popc32(m & ((1u << h) - 1u));
++			const bool up = r >= c;
++			r = up ? r - c : r;
++			m = up ? (m >> h) : m;
++			pos = up ? pos + h : pos;
++		}
++		return pos;
++	}
++
++	// Lane that owns hit j of the warp queue: the number of lanes l with incl(l) <= j, where incl is
++	// the (non-decreasing) inclusive prefix sum of the per-lane hit counts and 0 <= j < incl(31).
++	// Five probes (lower-bound search over 32 lanes); on the device incl_at(l) is
++	// __shfl_sync(full, incl, l), executed by all 32 lanes (the probes are unconditional, only the
++	// update is a select).
++#if defined(__CUDACC__) && !defined(__clang__)
++#pragma nv_exec_check_disable
++#endif
++	template<class InclAt>
++	GPSDOF_HD int compact_source_lane(const int j, const InclAt& incl_at) {
++		int L = 0;
++#if defined(__CUDA_ARCH__)
++#pragma unroll
++#endif
++		for (int step = 16; step >= 1; step >>= 1) {
++			const int v = incl_at(L + step - 1);
++			L = (v <= j) ? L + step : L;
++		}
++		return L;
++	}
++
++	// One shuffle word for (exclusive prefix, mask) when the mask has at most 16 bits (R = 2 with
++	// B = 2: 8 bits; excl <= 31 * BITS < 2^16). For BITS > 16 the kernel shuffles both separately.
++	template<int BITS>
++	GPSDOF_HD uint32_t compact_pack(const int excl, const uint32_t mask) {
++		static_assert(BITS <= 16, "pack only for masks of at most 16 bits");
++		return (static_cast<uint32_t>(excl) << 16) | mask;
++	}
++	template<int BITS>
++	GPSDOF_HD void compact_unpack(const uint32_t packed, int& excl, uint32_t& mask) {
++		static_assert(BITS <= 16, "pack only for masks of at most 16 bits");
++		excl = static_cast<int>(packed >> 16);
++		mask = packed & 0xFFFFu;
++	}
++
++	// float <-> 32-bit word of the staging area (bit-exact)
++	GPSDOF_HD uint32_t stage_word(const float v) {
++#if defined(__CUDA_ARCH__)
++		return __float_as_uint(v);
++#else
++		uint32_t u;
++		std::memcpy(&u, &v, sizeof(u));
++		return u;
++#endif
++	}
++	GPSDOF_HD float stage_float(const uint32_t u) {
++#if defined(__CUDA_ARCH__)
++		return __uint_as_float(u);
++#else
++		float v;
++		std::memcpy(&v, &u, sizeof(v));
++		return v;
++#endif
++	}
++
++	// Per-thread splat constants, staged once per thread in shared memory: one row of STRIDE 32-bit
++	// words per thread. STRIDE is odd, so 32 different source lanes read 32 different banks and equal
++	// source lanes broadcast. Phase A keeps base, L and the class parameters in registers; the conic,
++	// extent, opacity, colour and depth are only needed by the consumer of a hit and live only here.
++	//   no motion: base.xy, g, ext.xy, conic.xyz, opacity, colour lo/hi, depth word >> 32  (12 words)
++	//   motion:    base.xy, motion.xy, z_open, dz, ext.xy, conic.xyz, opacity, colour lo/hi (14 words;
++	//              depth and g(z_s) are per class)
++	template<bool MOTION>
++	struct CompactStage {
++		static constexpr int BASE_X = 0, BASE_Y = 1;
++		static constexpr int G = 2;                                          // no motion only
++		static constexpr int MOTION_X = 2, MOTION_Y = 3, Z_OPEN = 4, DZ = 5; // motion only
++		static constexpr int EXT_X = MOTION ? 6 : 3, EXT_Y = EXT_X + 1;
++		static constexpr int CONIC_X = EXT_X + 2, CONIC_Y = CONIC_X + 1, CONIC_Z = CONIC_X + 2;
++		static constexpr int OPACITY = CONIC_Z + 1;
++		static constexpr int COLOR_LO = OPACITY + 1, COLOR_HI = COLOR_LO + 1;
++		static constexpr int DEPTH_HI = COLOR_HI + 1;                        // no motion only
++		static constexpr int WORDS = MOTION ? COLOR_HI + 1 : DEPTH_HI + 1;
++		static constexpr int STRIDE = WORDS | 1;
++	};
++
+ } // namespace GpsDof
+diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
+index 1bbe52c..2818b0c 100644
+--- a/src/dof/headless_main.cu
++++ b/src/dof/headless_main.cu
+@@ -27,6 +27,9 @@
+ // (warm-up frames use f = 0), with the per-run offsets (ox, oy, u_run) = the first three
+ // uniform() of splitmix64(uint32(job "seed")). The report echoes "frame_sampler",
+ // "frame_index" (per averaged frame, next to "frame_seeds"), "run_seed" and "run_offsets".
++// Patch 0009 adds "interleave_compaction": true (default; --no-interleave-compaction) | false
++// (patch 0008's per-lane accept loop, for A/B timing; same splats). The report echoes
++// "interleave_compaction" and "compacted_kernel" (true iff the warp-compacted R >= 2 kernel ran).
+ // ---------------------------------------------------------------------------
+ #include "config.h"
+ 
+@@ -228,6 +231,9 @@ namespace {
+ 		fx.frame_sampler = GpsDof::frame_sampler_from_name(sampler.c_str());
+ 		if (fx.frame_sampler < 0)
+ 			throw std::runtime_error("frame_sampler must be \"ld\", \"random\" or \"ld_fixed_jitter\", got \"" + sampler + "\"");
++		// [gps-dof 0009] "interleave_compaction": true (default, or --no-interleave-compaction) | false (patch 0008's
++		// per-lane accept loop; same splats, for A/B timing). Only R >= 2 interleaved jobs are affected.
++		fx.interleave_compaction = job.value("interleave_compaction", base_fx.interleave_compaction);
+ 		// per-run offsets of the low-discrepancy sequence from the job seed; f is set per frame in main()
+ 		fx.run_seed = static_cast<uint32_t>(job.value("seed", 0));
+ 		fx.frame_index = 0;
+@@ -251,6 +257,7 @@ namespace {
+ 		j["method"] = fx.interleaved ? "interleaved" : "moment";
+ 		j["interleave"] = GpsDof::clamp_interleave_R(fx.interleave_R);
+ 		j["frame_sampler"] = GpsDof::frame_sampler_name(fx.frame_sampler);
++		j["interleave_compaction"] = fx.interleave_compaction;
+ 		return j;
+ 	}
+ 
+@@ -463,6 +470,10 @@ int main(int argc, char** argv) {
+ 		// [gps-dof 0008] sampler inputs of make_samples besides the seed (replayable by prototype/interleave.py)
+ 		rep["frame_sampler"] = GpsDof::frame_sampler_name(fxs.frame_sampler);
+ 		rep["frame_index"] = frame_indices;
++		// [gps-dof 0009] whether the warp-compacted kernel ran (interleaved, R >= 2, interleave_compaction)
++		rep["interleave_compaction"] = fxs.interleave_compaction;
++		rep["compacted_kernel"] = fxs.interleaved && any_blur(fxs) && fxs.interleave_compaction
++			&& GpsDof::clamp_interleave_R(fxs.interleave_R) >= 2;
+ 		rep["run_seed"] = fxs.run_seed;
+ 		{
+ 			double off[3];
+@@ -481,7 +492,8 @@ int main(int argc, char** argv) {
+ 		rep["model_path"] = settings.model_path;
+ 		std::ofstream(base + ".json") << rep.dump(2);
+ 		run_summary.push_back({ {"name", name}, {"gpu_ms_median", rep["gpu_ms_median"]}, {"points_mean", rep["points_mean"]},
+-								{"method", rep["method"]}, {"interleave", rep["interleave"]}, {"frame_sampler", rep["frame_sampler"]} });
++								{"method", rep["method"]}, {"interleave", rep["interleave"]}, {"frame_sampler", rep["frame_sampler"]},
++								{"interleave_compaction", rep["interleave_compaction"]} });
+ 		std::cout << "[gps-dof] " << name << ": " << rep["gpu_ms_median"].get<double>() << " ms (GPU, median), "
+ 			<< static_cast<long long>(mean_of(points)) << " points" << std::endl;
+ 	}
+diff --git a/src/parse_args.cuh b/src/parse_args.cuh
+index 9cf56e9..66b435a 100644
+--- a/src/parse_args.cuh
++++ b/src/parse_args.cuh
+@@ -170,6 +170,15 @@ RenderSettings parseCommandLine(int argc, char** argv) {
+             if (smp < 0) std::cout << "--frame-sampler expects ld_fixed_jitter, ld or random (got " << v << "), using ld_fixed_jitter\n";
+             settings.camera_effects.frame_sampler = smp < 0 ? GPSDOF_SAMPLER_LD_FIXED_JITTER : smp;
+         }
++        else if (arg == "--no-interleave-compaction") {
++            // [gps-dof 0009] R >= 2: patch 0008's per-lane accept loop instead of the warp-compacted kernel
++            // (same splats, A/B timing only)
++            settings.camera_effects.interleave_compaction = false;
++        }
++        else if (arg == "--interleave-compaction") {
++            // [gps-dof 0009] --interleave-compaction 0|1 (default 1)
++            settings.camera_effects.interleave_compaction = std::stoi(argv[++i]) != 0;
++        }
+         else if (arg == "--sampler-seed") {
+             // [gps-dof 0008] --sampler-seed <uint32>: viewer seed of the per-run offsets / jitter of the "ld*" samplers
+             // (default: drawn at startup; the headless runner uses the job "seed" instead)
+-- 
+2.43.0
+
