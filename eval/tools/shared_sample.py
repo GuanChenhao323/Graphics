@@ -44,11 +44,11 @@ def frame_camera(cam, c2w_open, has_cam_mb, lens, t, focus):
     return fc
 
 
-def make_jobs(ref_scene, ref_job, cams, width, frames, seed):
+def make_jobs(ref_scene, ref_job, cams, width, frames, seed, sampler="sobol"):
     """GPS jobs whose frame average is the shared-sample estimate with `frames` samples."""
     has_dof, has_cam_mb, has_obj_mb = job_effects(ref_job)
     cam = job_camera(ref_job, cams, width)
-    lens, ts = job_samples(ref_job, frames, "sobol", seed)
+    lens, ts = job_samples(ref_job, frames, sampler, seed)
     if len(ts) < frames:  # no effect: plain pinhole
         lens, ts = np.zeros((frames, 2)), np.ones(frames)
     focus = float(ref_job["dof"]["focus_distance"]) if has_dof else None
@@ -80,6 +80,8 @@ def main():
     ap.add_argument("names", nargs="+", help="reference job names")
     ap.add_argument("--frames", type=int, nargs="+", default=[64])
     ap.add_argument("--seed", type=int, default=777, help="differs from the reference's sampler seed")
+    ap.add_argument("--sampler", default="sobol", choices=["sobol", "halton", "random"],
+                    help="lens sampler across frames (random = what interleaved R=1 does per frame)")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--out", default=None, help="default <run>/shared_sample")
     ap.add_argument("--no-lpips", action="store_true")
@@ -95,7 +97,7 @@ def main():
     for name in a.names:
         rj = next(x for x in ref_jobs["jobs"] if x["name"] == name)
         for n in a.frames:
-            js, is_multi = make_jobs(sc, rj, cams, int(sc["width"]), n, a.seed)
+            js, is_multi = make_jobs(sc, rj, cams, int(sc["width"]), n, a.seed, a.sampler)
             jobs += js
             multi[(name, n)] = is_multi
     jpath = os.path.join(out, "jobs.json")
