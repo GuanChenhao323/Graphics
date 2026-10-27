@@ -296,3 +296,185 @@ offsets = `run_offsets(settings.camera_effects.run_seed)` (headless: job `seed`;
 `std::random_device` at start-up, printed, `--sampler-seed` fixes it). `frame_sampler`:
 `ld_fixed_jitter` (default; R2 shift with the lens jitter fixed per run), `ld` (per-frame
 jitter — improves the shutter dimension only, see math.md 11.7), `random` (= 0007 bit for bit).
+
+## Patch 0009 (warp-cooperative compaction of the interleaved splat)
+
+Motivation (daily 2026-10-27 Sec. 3, `results/perf0008/`): with 0008, R = 2 costs 1.5–2.0× the
+pinhole frame (target ≤ 1.3×). Per xy a lane accepts 0–4 classes (R = 2: 32/42/21/5 %), the
+`while (accepted)` loop runs the full splat body once per accepted class, and the warp waits for
+its busiest lane: ≈ 2.8–2.9 bodies per draw instead of 1. Diag 1 ("first hit only", biased, not a
+candidate) reached 1.00–1.12×, so the class test is cheap and the serialisation is the cost; diag 2
+(per-lane work queue) was slower because K = 4 draws per thread do not even out per lane.
+
+### Schedule (`splatGaussianPointInterleavedCompact<R, MOTION, DOF>`, R ∈ {2, 4})
+
+Kernel `splatGaussianPointsKernelInterleaved<R, MOTION, COMPACT>`. `COMPACT = false` is the 0008
+kernel unchanged: it is the A/B switch `interleave_compaction` (default true), and R = 1 always uses it.
+Per thread (one GPS point, T = numPasses · K draws), per batch of B = `GPSDOF_COMPACT_BATCH` = 2
+consecutive draws p, p + 1:
+
+1. **Phase A, per lane** (0008 code): draw xy from the thread's pcg2d stream, q₀ = base + L·xy, class
+   test of all R² classes → hit mask. The two draws' masks share one register (bit b·R² + s;
+   BITS = 2R² = 8 for R = 2, 32 for R = 4). With an odd T, the last batch has one draw.
+2. **Phase B, warp**: `cnt = __popc(mask)`, an inclusive scan over the lanes with 5 `__shfl_up_sync`,
+   H = `__shfl_sync(incl, 31)` (warp-uniform, ≤ 32·BITS). The queue is lane-major: lane 0's hits in
+   bit order, then lane 1's, and so on. Rounds r = 0, 32, … < H: lane l takes hit j = r + l:
+   - `src = compact_source_lane(j)`: a 5-probe lower-bound search, each probe a `__shfl_sync` of incl;
+   - (excl, mask) of src in one shuffle (`compact_pack`, R = 2; two shuffles for R = 4);
+   - `bit = nth_set_bit(mask_src, j − excl_src)` gives draw slot b = bit / R² and class s = bit mod R²;
+   - q₀ of draw b of src (4 shuffles: both draws' q₀, then a select), pass = (p + b) / K.
+
+   Then the 0008 splat body for (src, b, s) with src's constants:
+   - q_s = class_point(s, q₀), x, y, μ_s = class_point(s, base);
+   - tile bounds at μ_s and the bounds test;
+   - δ, `gaussian_value`, the 1/255 test;
+   - depth (MOTION: `class_depth(t_s)`; otherwise the staged depth word) and colour;
+   - `posToMemory`, read-test, `atomicMin` / `atomicAddColor`.
+
+   All 32 lanes do one hit per round, except in the last round.
+
+The host emulation (`tests/cpp/test_camera_effects.cpp compaction`) gives these splat-body rounds per draw for R = 2:
+
+| warp layout | per-lane loop (0008) | compacted, B = 2 |
+|---|---|---|
+| mixed warps (runs of 1–6 lanes per Gaussian, culled lanes, partial warps) | 2.80 | **1.10** |
+| one defocused Gaussian over the whole warp | 2.55 | 0.99 |
+
+For comparison, B = 1 would give 1.23, and the lower bound "one body per draw with any hit" (about diag 1) is 1.00.
+With B = 2, fewer than 1.0 rounds per draw is possible because two draws' hits share the tail round.
+
+**What changed in the loop nesting.** The splats of two draws are deferred until both have been drawn, and other
+lanes execute them. Everything else is unchanged:
+- the per-thread order of the draws (draw p, then p + 1, from the same seed `makeSeed(idx, frame_seed)`);
+- num_points = 1 per thread, K = ss²·POINTS_PER_KERNEL, pass = p / K;
+- the per-Gaussian Poisson count (preprocess untouched).
+
+The set of (point, class) splats and their (pixel, pass, depth | colour) words is identical
+to 0008's; only the order of the atomics changes. `atomicMin` (unbiased splatting, the default) and
+the integer CAS of `atomicAddColor` do not depend on order, so the image is expected to be
+**bit-identical** with compaction on and off.
+
+### Getting the Gaussian's data to the consumer: shuffle vs. shared vs. reload
+
+* *Shuffle everything* (q₀, base, g / motion / z_open / dz, extent, conic, opacity, colour, depth).
+  This takes 14–18 shuffles per round, and every lane must keep all its constants live for the
+  whole sample loop because they are the shuffle source. That is the 0008 live set plus the
+  consumer's copies: an estimated +8–12 registers (≈ 57–68; the MOTION instances above 64).
+* *Reload from the preprocess output.* GPS stores no projected per-Gaussian data, only point
+  weights. Everything except colour / opacity comes from `computeCov2D` in the transform, which is
+  too expensive per hit.
+* **Chosen**: shuffle only the per-draw state (q₀ of both draws, the scan word(s)), and stage the
+  per-thread constants **once per thread** in a static shared array (`GpsDof::CompactStage`):
+  - one row of 13 / 15 words per thread, written before the loop and made visible with `__syncwarp()`;
+  - the stride is odd, so 32 different source lanes hit 32 different banks and equal sources broadcast;
+  - the consumer reads its source's row with ≈ 12 LDS per hit.
+
+  Conic (3), extent (2), colour (2) and the depth word (2) are not needed by Phase A, so they leave
+  the registers, and that pays for the scan / q₀ state.
+
+| | words | contents |
+|---|---|---|
+| no motion | 12 (stride 13) | base.xy, g, ext.xy, conic.xyz, opacity, colour lo / hi, depth word >> 32 (its low 32 bits are 0: DEPTH_SHIFT = 36) |
+| motion | 14 (stride 15) | base.xy, motion.xy, z_open, dz, ext.xy, conic.xyz, opacity, colour lo / hi (depth and g(z_s) are per class) |
+
+Shared memory per 256-thread block is 13.3 KB / 15.4 KB. The array has `GPSDOF_COMPACT_MAX_BLOCK`
+= 256 rows, so the compacted kernels launch with `cudaOccupancyMaxPotentialBlockSize(..., limit 256)`,
+rounded down to a multiple of 32 because the collectives need full warps. Shared memory does not
+limit occupancy at ≤ 64 registers:
+- A100: 4 blocks × 15 KB = 60 KB of 164 KB;
+- sm_86: 6 blocks × 15 KB = 90 KB of 100 KB.
+
+### Inactive lanes and deadlock freedom
+
+No lane returns before the collectives. A lane gets `valid = false` when `idx >= numPoints` (last
+warp) or when the transform fails (culled, behind the camera, `det <= 0`). Such a lane has no draws,
+mask 0 and no staging row. It still runs the scan and consumes other lanes' hits; in 0008 these lanes
+sat idle, so this is a utilisation gain.
+
+The only exit is `if (__ballot_sync(full, valid) == 0) return;`, which is uniform per warp. The rest
+of the collective part is safe because:
+- all its loop bounds are warp-uniform (T is a kernel argument, H comes from a shuffle);
+- every `__shfl_sync` / `__shfl_up_sync` / `__syncwarp` uses the full mask and sits outside divergent
+  code: the probes and fetches run for all lanes, also past the end of the queue;
+- only the splat body is under `if (j < H)`, and its early outs are plain `continue`s with no
+  collective after them;
+- MOTION kernels branch on `camFx.dof_enabled`, which is kernel-uniform.
+
+### Register budget (expected; measure with `cuobjdump --dump-resource-usage`)
+
+Live across the sample loop:
+- seed 2, opacity 1, L 3, base 2;
+- g 1 (no motion), or motion 2 + z_open + dz + 1/z_f + g_max (motion);
+- loop counter / T / K 3, staging address 1, lane 1, valid 1.
+
+That is ≈ 15 (no motion) / 20 (motion), about 8 fewer than 0008 (no conic, extent, colour, depth
+word). Phase B adds mask / packed 1, incl 1, excl 1, H 1, round 1 and q₀ of two draws 4, ≈ 9. The
+splat-body peak is 0008's (q_s, x, y, μ_s, bounds 4, δ, conic 3, α, depth 2, colour 2, index,
+pointer 2) plus src / bit / slot / staging pointer.
+
+| kernel | 0008 measured | expected 0009 | shared / block (256) | local |
+|---|---|---|---|---|
+| `…Interleaved<2, false, true>` | 47 | ≈ 44–54 | 13 312 B | 0 |
+| `…Interleaved<4, false, true>` | 47 | ≈ 45–55 (one more shuffled word, nth_set_bit<32>) | 13 312 B | 0 |
+| `…Interleaved<2, true, true>` | 55 | ≈ 50–60 | 15 360 B | 0 |
+| `…Interleaved<4, true, true>` | 51 | ≈ 50–60 | 15 360 B | 0 |
+| `…Interleaved<R, ·, false>` | 46–55 | = 0008 (same code) | 0 | 0 |
+
+No per-thread array is indexed dynamically:
+- the hit mask is a scalar;
+- the draw slot is a select between two shuffled q₀;
+- the class table is `__constant__` (LDC with a register index, as in 0008's accept loop);
+- the staging array is in shared memory.
+
+If an instance exceeds 64 registers, try `__launch_bounds__(256, 4)` on the COMPACT instances
+first (they never launch more than 256 threads per block).
+
+### Cost model and expected speedup
+
+Extra work on top of 0008:
+- per batch (two draws): Phase A as 0008, plus `popc`, 5 `SHFL.UP` and 1 `SHFL`;
+- per round: 5 + 1 shuffles (R = 4: 5 + 2) plus 4 for q₀, `nth_set_bit` (3 / 5 popc-select steps),
+  and ≈ 12 LDS.
+
+That is roughly 25–35 issue slots on top of the ≈ 80–100 of the splat body (bounds,
+`gaussian_value`, Morton `posToMemory`, the 64-bit read / atomic).
+
+Expected result:
+- splat stage: with 1.0–1.1 rounds per draw instead of 2.8 and +30 % per round, it should drop from
+  0008's 2.3× pinhole (c050 dof16: 10.72 vs 4.70 ms) to ≈ 1.3–1.5×;
+- frame, R = 2 dof16 / mbcam48: from 2.02× to **≈ 1.15–1.25× pinhole**. Diag 1's 1.00–1.12× is the
+  floor; mbobj32 stays at ≈ 1.1×;
+- R = 4: from 2.0–2.9× to ≈ 1.3–1.5×.
+
+This rests on four assumptions:
+1. Diag 1 is ≈ one round per draw, so the frame time is roughly linear between diag 1 (1 round) and
+   0008 (2.8 rounds).
+2. The shuffle / LDS overhead is ≤ 30 % of a round. It is issue cost only, with no global memory traffic.
+3. Occupancy is not lower than 0008's: registers within ±5, and shared memory not limiting.
+4. Atomics and image-buffer traffic are unchanged, because the splats are the same.
+
+### What the server agent should measure
+
+1. `cuobjdump --dump-resource-usage` on the 0009 binary:
+   - REG / SHARED / LOCAL for the four `<R, MOTION, true>` instances: expect ≤ 64 registers,
+     13 312 / 15 360 B shared and LOCAL 0;
+   - the `<R, MOTION, false>` instances should equal 0008's (46/47, 47/55, 47/51), and the pinhole kernel 51.
+2. **Bit identity.** Run the four E1 jobs of `results/perf0008/README.md` Sec. 4 (4 frames: R = 2 dof16,
+   mbcam48, mbobj32, plus one R = 4 dof16) with `"interleave_compaction": true` and with `false`, on
+   the same binary. The PFMs should be byte-identical. A difference means the consumer's
+   recomputation is not bit-identical to the source's class test (e.g. different FMA contraction in
+   `gaussian_value`). Report the pixel fraction and max |Δ|; do not accept a difference silently.
+3. **Frame time** with `results/perf0008/ab_frame_time.py` (64 frames, warm-up 8, 3 repetitions,
+   alternated):
+   - jobs: pinhole, R = 2 {dof16, mbcam48, mbobj32} and R = 4 {dof16, mbcam48}, on c000 / c050 / c100,
+     each with compaction on and off (the off rows must reproduce 0008's 1.5–2.0×);
+   - report `gpu_ms_median` ratios vs pinhole and `stage_ms_mean.splat` (`--profile-stages`);
+   - criterion: R = 2 ≤ 1.30× with compaction on, pinhole and moment unchanged vs 0008 (≤ 1.03).
+4. If R = 2 misses 1.3×, run Nsight Compute on the splat kernel with compaction on and off:
+   - `smsp__thread_inst_executed_per_inst_executed.ratio` (lane utilisation; expect it to rise);
+   - `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` (expect ≈ 0);
+   - `sm__warps_active.avg.pct_of_peak_sustained_active` (occupancy);
+   - the issue-slot share of SHFL / LDS.
+
+   Also rebuild with `GPSDOF_COMPACT_BATCH 1` (`camera_effects.cuh`) as a second A/B point. The host
+   model predicts 1.23 instead of 1.10 rounds per draw, with 2 fewer shuffles per round.
