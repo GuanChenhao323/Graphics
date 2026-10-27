@@ -8,6 +8,9 @@
 #   python eval/run_eval.py eval/configs/e1_interleave_bicycle.yaml \
 #       --reference-from <t4 run>,<mb_ablation run>
 # E2 (low-frame look) uses this run: eval/tools/ghosting_grid.py.
+# Patch 0008: r1/r2/r4 are pinned to frame_sampler random (= the patch-0007 E1 runs); r2_ld is
+# R = 2 with the headless default frame sampler (ld_fixed_jitter), so r2_ld vs r2 measures the
+# frame-indexed low-discrepancy gain in the same run (docs/math.md Sec. 11.7).
 name: e1_interleave_bicycle
 scene: {model_path: data/models/bicycle, width: 1920}
 cameras: [0, 50, 100]
@@ -43,9 +46,10 @@ crops:                                               # = e3_multilayer_bias.yaml
   - {name: white_object, camera: 50, rect: [945, 840, 1365, 975]}
   - {name: bike_frame, camera: 0, rect: [585, 270, 1230, 735]}
 methods:
-  - {name: r1, method: interleaved, interleave: 1}
-  - {name: r2, method: interleaved, interleave: 2}
-  - {name: r4, method: interleaved, interleave: 4}
+  - {name: r1, method: interleaved, interleave: 1, frame_sampler: random}
+  - {name: r2, method: interleaved, interleave: 2, frame_sampler: random}
+  - {name: r4, method: interleaved, interleave: 4, frame_sampler: random}
   - {name: moment, method: moment}
+  - {name: r2_ld, method: interleaved, interleave: 2}                  # default sampler (ld_fixed_jitter)
 variants:
   - {name: ours}

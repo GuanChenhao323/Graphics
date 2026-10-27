@@ -169,6 +169,8 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
                         "points_mean": g.get("points_mean")})
             for k, v in (g.get("stage_ms_mean") or {}).items():
                 row[f"stage_{k}_ms"] = v
+            if _echo(g, "frame_sampler") is not None:   # patch 0008 report field
+                row["frame_sampler"] = _echo(g, "frame_sampler")
             exp = e.get("expect")
             if exp:
                 row["method_echo"] = _echo(g, "method")
@@ -182,7 +184,8 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
                 if missing and "missing" not in warned:
                     warned.add("missing")
                     print(f"WARNING: {os.path.basename(gps_json)} does not echo {missing}: is gps_headless "
-                          "built with patch 0007? (methods may all have rendered the default)")
+                          "built with patch 0007 (method / interleave) and 0008 (frame_sampler)? "
+                          "(methods may all have rendered the default)")
         rows.append(row)
     return rows
 

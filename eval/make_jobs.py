@@ -22,11 +22,16 @@ Scene-independent parameters
                                 point at the focus/median depth moves P output pixels
 
 Plan-v2 extensions (all optional; a config without them expands exactly as before)
-  methods: [{name, method, interleave}]
+  methods: [{name, method, interleave, frame_sampler}]
                              -> every GPS job of a blurred effect is fanned out once per
-                                method (job fields "method" / "interleave"); pinhole effects
-                                get one job (method "default"). No ``methods`` = no fields
-                                passed, the headless default applies, method column "default".
+                                method (job fields "method" / "interleave" / "frame_sampler");
+                                pinhole effects get one job (method "default"). No ``methods``
+                                = no fields passed, the headless default applies, method
+                                column "default".
+  frame_sampler: ld_fixed_jitter | ld | random
+                             -> (top level, patch 0008) written into every GPS job; a method's
+                                own ``frame_sampler`` wins. Absent everywhere = the field is
+                                omitted and the headless default (ld_fixed_jitter) applies.
   effects[].cameras          -> render this effect only for these camera indices
   crops: [{name, camera, rect: [x0, y0, x1, y1], effects?}]
                              -> output-pixel rectangles (top-down rows, x1/y1 exclusive)
@@ -64,6 +69,8 @@ GPS_DEFAULTS = {"samples_per_pixel": 1, "supersampling_factor": 2, "frames": [16
 
 METHOD_KINDS = ("interleaved", "moment")
 INTERLEAVE_R = (1, 2, 4)
+FRAME_SAMPLERS = ("ld_fixed_jitter", "ld", "random")   # gps_headless "frame_sampler" (patch 0008)
+HEADLESS_DEFAULT_R = 2                                 # patch 0008 (0007: 4)
 DEFAULT_METHOD = "default"
 BASELINE_SCRIPTS = {"dofgs_gsplat": os.path.join(ROOT, "eval", "baselines", "dofgs_gsplat.py"),
                     "postprocess_dof": os.path.join(ROOT, "eval", "baselines", "postprocess_dof.py")}
@@ -73,7 +80,8 @@ def parse_methods(cfg):
     """``methods:`` -> [{name, fields, kind, interleave}], or None when absent (old behaviour).
 
     ``fields`` is what goes into the gps_headless job: {"method": kind} plus {"interleave": R}
-    when given. An interleaved method without ``interleave`` uses the headless default (R=4)."""
+    and {"frame_sampler": s} when given. An interleaved method without ``interleave`` uses the
+    headless default (R = 2 since patch 0008)."""
     ms = cfg.get("methods")
     if not ms:
         return None
@@ -97,9 +105,24 @@ def parse_methods(cfg):
             if R not in INTERLEAVE_R:
                 raise ValueError(f"methods[{name}]: interleave must be one of {INTERLEAVE_R}, got {R}")
             fields["interleave"] = R
+        if m.get("frame_sampler") is not None:
+            fields["frame_sampler"] = parse_frame_sampler(m["frame_sampler"], f"methods[{name}]")
         out.append({"name": name, "fields": fields, "kind": kind,
-                    "interleave": R if R is not None else (4 if kind == "interleaved" else 0)})
+                    "interleave": R if R is not None else (HEADLESS_DEFAULT_R if kind == "interleaved" else 0)})
     return out
+
+
+def parse_frame_sampler(v, where="frame_sampler"):
+    v = str(v)
+    if v not in FRAME_SAMPLERS:
+        raise ValueError(f"{where}: frame_sampler must be one of {FRAME_SAMPLERS}, got {v!r}")
+    return v
+
+
+def top_frame_sampler(cfg):
+    """Top-level ``frame_sampler:`` (None = omit the job field, headless default)."""
+    v = cfg.get("frame_sampler")
+    return None if v is None else parse_frame_sampler(v)
 
 
 def parse_crops(cfg):
@@ -344,6 +367,7 @@ def main(argv=None):
     effects = cfg.get("effects") or [{"name": "pinhole"}]
     variants = cfg.get("variants") or [{"name": "ours"}]
     methods = parse_methods(cfg)
+    frame_sampler = top_frame_sampler(cfg)
     crops = parse_crops(cfg)
     baselines = parse_baselines(cfg)
     ref_from = a.reference_from.split(",") if a.reference_from else list(cfg.get("reference_from") or [])
@@ -394,6 +418,8 @@ def main(argv=None):
                               "save_depth": bool(gps["save_depth"]), "save_png": bool(gps["save_png"]),
                               "profile_stages": True}
                         gj.update(copy.deepcopy(fields))
+                        if frame_sampler is not None:
+                            gj["frame_sampler"] = frame_sampler
                         if meth:
                             gj.update(meth["fields"])
                         if "coc_max_px" in var and "dof" in gj:
@@ -417,6 +443,8 @@ def main(argv=None):
                                 "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
                         if meth:
                             pair["expect"] = dict(meth["fields"])  # checked against the GPS JSON echo
+                            if "frame_sampler" in gj:
+                                pair["expect"]["frame_sampler"] = gj["frame_sampler"]
                         if pair_crops:
                             pair["crops"] = pair_crops
                         pairs.append(pair)
@@ -457,6 +485,8 @@ def main(argv=None):
            "scene": scene_block, "pairs": pairs}
     if methods is not None:
         man["methods"] = [{"name": m["name"], **m["fields"]} for m in methods]
+    if frame_sampler is not None:
+        man["frame_sampler"] = frame_sampler
     if man_baselines:
         man["baselines"] = man_baselines
     if ref_from:

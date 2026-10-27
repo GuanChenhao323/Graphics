@@ -22,6 +22,9 @@ gps:
   hierarchical_culling: false
 reference: {samples: 256, checkpoints: [32, 64, 128, 256]}
 reference_from: [runs/t4_dof_bicycle, runs/mb_ablation_bicycle]
+# patch 0008: keep patch 0007's independent per-frame samples, which is what
+# shared_sample.py --sampler random reproduces (E0 criterion, daily 2026-10-26 Sec. 25 item 7)
+frame_sampler: random
 effects:
   - {name: pinhole}                                  # frame-time denominator (t4 pinhole refs)
   - name: dof16                                      # = t4_dof_bicycle dof16

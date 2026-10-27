@@ -13,8 +13,8 @@ reference renderer plus a manifest pairing every GPS image with its reference.
 | `ablation_bicycle.yaml` | scaled vs fixed cutoff, occlusion culling, CoC clamp, K=1, 1x1 SS | all |
 | `scaling_*.yaml` | frame time vs scene size (truck ... Jastrzebia Gora) | `gps` |
 | `mb_ablation_bicycle.yaml` | camera/object motion blur + GPS ablations (v1 kernel) | all |
-| `e0_interleave_parity.yaml` | plan v2 E0: interleaved R=1 vs `eval/tools/shared_sample.py` (c050 dof16, c000 mbcam48, 64 frames); then `eval/tools/compare_e0.py` (+-0.3 dB) | all (refs reused) |
-| `e1_interleave_bicycle.yaml` | plan v2 E1: dof4/8/16, mbcam16/48, mbobj32 x {R=1, 2, 4, moment} x 1/4/16/64 frames, 3 cameras; also the source of the E2 grids (`eval/tools/ghosting_grid.py`) | all (refs reused) |
+| `e0_interleave_parity.yaml` | plan v2 E0: interleaved R=1 (`frame_sampler: random`) vs `eval/tools/shared_sample.py --sampler random` (c050 dof16, c000 mbcam48, 64 frames); then `eval/tools/compare_e0.py` (+-0.3 dB) | all (refs reused) |
+| `e1_interleave_bicycle.yaml` | plan v2 E1: dof4/8/16, mbcam16/48, mbobj32 x {R=1, 2, 4 (frame_sampler random), moment, r2_ld (R=2, default sampler)} x 1/4/16/64 frames, 3 cameras; also the source of the E2 grids (`eval/tools/ghosting_grid.py`) | all (refs reused) |
 | `e3_multilayer_bias.yaml` | plan v2 E3: foreground-crop bias of moment / R=4 / DOF-GS-style baseline (dof16, mbcam48, T4 cameras) | all + `baseline` (refs reused) |
 | `e4_scaling_v2.yaml` | plan v2 E4: pinhole / dof16 / mbcam48 with R=4 (and moment) over bicycle_dc_x1/4/9/16 + truck, occlusion culling off (`scenes:`) | `jobs,gps` |
 
@@ -87,7 +87,9 @@ scenes:                              # several scenes in one config (run_eval lo
 |---|---|
 | `methods[].name` | label; job names become `<ref>_<variant>_<name>_f<frames>`, the `method` column of metrics.csv / summary |
 | `methods[].method` | `interleaved` (default) or `moment` -> job field `"method"` |
-| `methods[].interleave` | 1, 2 or 4 -> job field `"interleave"`; omitted = headless default (R = 4); not allowed with `moment` |
+| `methods[].interleave` | 1, 2 or 4 -> job field `"interleave"`; omitted = headless default (R = 2 since patch 0008, 4 before); not allowed with `moment` |
+| `methods[].frame_sampler` | `ld_fixed_jitter`, `ld` or `random` -> job field `"frame_sampler"` (patch 0008); overrides the top-level key |
+| `frame_sampler:` (top level) | written into every GPS job; omitted (and no method sets it) = no field, headless default `ld_fixed_jitter`; `metrics.csv` gets the echoed `frame_sampler` column |
 | no `methods:` | no `method` / `interleave` fields in the jobs (headless default applies); `method` column = `default` |
 | pinhole effects | not fanned out (method has no effect without dof/motion): one job, method `default`; it is the frame-time denominator for every method |
 | `effects[].cameras` | restrict an effect to some cameras (E0: c000 mbcam48 + c050 dof16 only) |

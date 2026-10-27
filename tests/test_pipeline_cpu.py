@@ -138,9 +138,10 @@ def fake_gps(run, jobs, rng, gpu_ms=lambda j: 10.0):
         write_pfm(os.path.join(run, "gps", jg["name"] + ".pfm"), img)
         rep = {"gpu_ms_median": gpu_ms(jg), "wall_ms_median": 11.0, "points_mean": 1e6,
                "stage_ms_mean": {"preprocess": 2, "distribute": 1, "splat": 6, "resolve": 1}}
-        if "dof" in jg or "motion" in jg:   # headless default when the job has no fields
+        if "dof" in jg or "motion" in jg:   # headless defaults (patch 0008) when the job has no fields
             rep.update({"method": jg.get("method", "interleaved"),
-                        "interleave": jg.get("interleave", 4 if jg.get("method", "interleaved") == "interleaved" else 0)})
+                        "interleave": jg.get("interleave", 2 if jg.get("method", "interleaved") == "interleaved" else 0),
+                        "frame_sampler": jg.get("frame_sampler", "ld_fixed_jitter")})
         with open(os.path.join(run, "gps", jg["name"] + ".json"), "w") as f:
             json.dump(rep, f)
 
@@ -162,7 +163,7 @@ def plan_v2_methods_and_crops(tmp, scene_dir, run1, cfg1):
         "reference": {"samples": 32, "checkpoints": [8, 32]},
         "reference_from": [run1],
         "effects": [eff["pinhole"], eff["dof4"], dict(eff["mbcam"], cameras=[1])],
-        "methods": [{"name": "r1", "method": "interleaved", "interleave": 1},
+        "methods": [{"name": "r1", "method": "interleaved", "interleave": 1, "frame_sampler": "random"},
                     {"name": "r4", "method": "interleaved", "interleave": 4},
                     {"name": "moment", "method": "moment"}],
         "baselines": [{"name": "dofgs", "script": "dofgs_gsplat", "effects": ["dof4"]}],
@@ -183,8 +184,10 @@ def plan_v2_methods_and_crops(tmp, scene_dir, run1, cfg1):
         if "dof" in j or "motion" in j:
             assert j["method"] in ("interleaved", "moment"), j
             assert j.get("interleave") == {"r1": 1, "r4": 4}.get(j["name"].split("_")[-2]), j
+            # frame_sampler only where the config asks for it (else the headless default applies)
+            assert j.get("frame_sampler") == {"r1": "random"}.get(j["name"].split("_")[-2]), j
         else:
-            assert "method" not in j and "interleave" not in j, j
+            assert "method" not in j and "interleave" not in j and "frame_sampler" not in j, j
     assert any(j["name"] == "cpu_methods_c000_dof4_ours_r4_f16" for j in jobs)
     # reference reuse: every reference job equals one of run1's -> all symlinked, nothing to render
     reused = json.load(open(os.path.join(run, "ref", "reused.json")))
@@ -220,6 +223,10 @@ def plan_v2_methods_and_crops(tmp, scene_dir, run1, cfg1):
     assert {r["method"] for r in rows} == {"default", "r1", "r4", "moment", "dofgs"}
     assert all(r["method_echo"] == {"r1": "interleaved", "r4": "interleaved", "moment": "moment"}[r["method"]]
                for r in rows if r["method"] in ("r1", "r4", "moment"))
+    # frame_sampler column from the GPS report (patch 0008): pinned for r1, headless default otherwise
+    assert all(r["frame_sampler"] == ("random" if r["method"] == "r1" else "ld_fixed_jitter")
+               for r in rows if r["method"] in ("r1", "r4", "moment"))
+    assert all("frame_sampler" not in r for r in rows if r["method"] in ("default", "dofgs"))
     metrics.write_csv(rows, os.path.join(run, "metrics.csv"))
     metrics.write_csv(crop_rows, os.path.join(run, "metrics_crops.csv"))
     # crop rows: camera 0 only (pinhole 3 + dof4 9 + baseline 1)
@@ -277,13 +284,15 @@ def plan_v2_methods_and_crops(tmp, scene_dir, run1, cfg1):
              "scenes": [{"tag": "a", "model_path": scene_dir}, {"tag": "b", "model_path": scene_dir}],
              "cameras": [0], "gps": {"frames": [2]}, "reference": {"samples": 1},
              "effects": [eff["pinhole"], eff["dof4"]],
-             "methods": [{"name": "r4", "method": "interleaved", "interleave": 4}, {"name": "moment", "method": "moment"}]}
+             "methods": [{"name": "r4", "method": "interleaved", "interleave": 4}, {"name": "moment", "method": "moment"}],
+             "frame_sampler": "ld"}   # top level: written into every GPS job (patch 0008)
     with open(os.path.join(tmp, "cfg_s.yaml"), "w") as f:
         yaml.safe_dump(cfg_s, f)
     runs = run_eval.main([os.path.join(tmp, "cfg_s.yaml"), "--out", os.path.join(tmp, "scal"), "--steps", "jobs"])
     assert [os.path.basename(r_) for r_ in runs] == ["cpu_scal_a", "cpu_scal_b"], runs
     for r_ in runs:
         for j in json.load(open(os.path.join(r_, "jobs_gps.json")))["jobs"]:
+            assert j["frame_sampler"] == "ld", j
             os.makedirs(os.path.join(r_, "gps"), exist_ok=True)
             with open(os.path.join(r_, "gps", j["name"] + ".json"), "w") as f:
                 json.dump({"gpu_ms_median": 10.0 if "dof" not in j else 11.0}, f)
@@ -307,12 +316,18 @@ def repo_configs_parse():
             for b in make_jobs.parse_baselines(c):
                 assert os.path.exists(b["script"]), b
     e1 = yaml.safe_load(open(os.path.join(ROOT, "eval", "configs", "e1_interleave_bicycle.yaml")))
+    rnd = {"frame_sampler": "random"}
     assert [(m["name"], m["fields"]) for m in make_jobs.parse_methods(e1)] == [
-        ("r1", {"method": "interleaved", "interleave": 1}), ("r2", {"method": "interleaved", "interleave": 2}),
-        ("r4", {"method": "interleaved", "interleave": 4}), ("moment", {"method": "moment"})]
+        ("r1", {"method": "interleaved", "interleave": 1, **rnd}), ("r2", {"method": "interleaved", "interleave": 2, **rnd}),
+        ("r4", {"method": "interleaved", "interleave": 4, **rnd}), ("moment", {"method": "moment"}),
+        ("r2_ld", {"method": "interleaved", "interleave": 2})]
     # E0/E1/E3 effect definitions must equal the runs whose references they reuse
     t4 = {e["name"]: e for e in yaml.safe_load(open(os.path.join(ROOT, "eval", "configs", "t4_dof_bicycle.yaml")))["effects"]}
     mb = {e["name"]: e for e in yaml.safe_load(open(os.path.join(ROOT, "eval", "configs", "mb_ablation_bicycle.yaml")))["effects"]}
+    # top-level frame_sampler (E0) and the E1 r2_ld variant (patch 0008)
+    e0 = yaml.safe_load(open(os.path.join(ROOT, "eval", "configs", "e0_interleave_parity.yaml")))
+    assert make_jobs.top_frame_sampler(e0) == "random"
+    assert make_jobs.top_frame_sampler(e1) is None
     for fn in ["e0_interleave_parity", "e1_interleave_bicycle", "e3_multilayer_bias"]:
         c = yaml.safe_load(open(os.path.join(ROOT, "eval", "configs", fn + ".yaml")))
         for e in c["effects"]:
@@ -324,12 +339,18 @@ def repo_configs_parse():
     for bad in [{"methods": [{"name": "x", "method": "moment", "interleave": 2}]},
                 {"methods": [{"name": "x", "interleave": 3}]},
                 {"methods": [{"name": "x", "method": "bogus"}]},
-                {"methods": [{"name": "default"}]}]:
+                {"methods": [{"name": "default"}]},
+                {"methods": [{"name": "x", "frame_sampler": "sobol"}]}]:
         try:
             make_jobs.parse_methods(bad)
             raise AssertionError(f"accepted {bad}")
         except ValueError:
             pass
+    try:
+        make_jobs.top_frame_sampler({"frame_sampler": "sobol"})
+        raise AssertionError("accepted frame_sampler sobol")
+    except ValueError:
+        pass
     print("repo configs parse: OK")
 
 
