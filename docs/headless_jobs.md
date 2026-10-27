@@ -16,7 +16,7 @@ fine too.
       "camera": {"position": [..], "rotation": [[..],[..],[..]]},   // optional pose override (3DGS convention)
       "frames": 16,                             // progressive frames averaged into the output
       "warmup_frames": 4,                       // rendered first, not averaged, not timed
-      "seed": 7,                                // decorrelates jobs
+      "seed": 7,                                // decorrelates jobs; also seeds the "ld" run offsets (patch 0008)
       "supersampling_factor": 2,
       "occlusion_culling": false,
       "hierarchical_culling": true,
@@ -37,7 +37,8 @@ fine too.
         "motion_max_px": 256                    // screen motion clamp in output pixels (GPS only)
       },
       "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
-      "interleave": 4,                          // R in {1, 2, 4}, only with "interleaved"; optional
+      "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional (default 2 since 0008)
+      "frame_sampler": "ld",                    // patch 0008: "ld" | "random" (= 0007) | "ld_fixed_jitter"; optional
       "reference": {"samples": 256}             // used by render_reference.py only
     }
   ]
@@ -59,10 +60,11 @@ Semantics
   effective value.
 * `method` / `interleave` (plan v2, `docs/plan_v2_interleaved.md` Sec. 2 and 4.1) select how
   `dof` / `motion` are rendered: `"interleaved"` = interleaved lens/shutter sampling with
-  R^2 samples per frame (`interleave` R = 1 is the shared-sample estimator, default R = 4);
+  R^2 samples per frame (`interleave` R = 1 is the shared-sample estimator, default R = 2
+  since patch 0008, R = 4 with patch 0007);
   `"moment"` = the v1 per-Gaussian moment-matched blur (baseline; `interleave` must be
   absent). Both fields are optional: a job without them uses the headless default
-  (interleaved, R = 4, once patch 0007 is applied; the v1 path before it). They have no
+  (interleaved, R = 2 with patch 0008, R = 4 with 0007 alone; the v1 path before 0007). They have no
   effect on a job without `dof` / `motion`. The GPS per-job JSON echoes both values;
   `eval/metrics.py` copies the echo into `method_echo` / `interleave_echo` and warns when
   the echo is missing or differs from the job (binary without patch 0007).
@@ -92,7 +94,17 @@ Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's fiel
 ## Plan v2 fields (patch 0007)
 
 - `"method": "interleaved" | "moment"` — default `interleaved`. `moment` is the v1 per-Gaussian moment-matching baseline.
-- `"interleave": 1 | 2 | 4` — class pattern size R (default 4). Other values are rejected and the job is skipped. Not allowed together with `"method": "moment"`.
+- `"interleave": 1 | 2 | 4` — class pattern size R (default 2 since patch 0008; 4 with patch 0007). Other values are rejected and the job is skipped. Not allowed together with `"method": "moment"`.
 - `occlusion_culling` now **defaults to false** whenever the job has a `dof` or motion block (it was always on before). Jobs that set it explicitly are unaffected.
 - Report fields added: `method`, `interleave`, `frame_method`, `frame_interleave`, `frame_seeds` (seed of `make_samples` per averaged frame); `effects` and `run_summary.json` also carry `method`/`interleave`.
 - Under DoF the BVH hierarchical culling is bypassed (the sheared lens frusta do not form a frustum); the report's `hierarchical_culling` shows the effective value.
+
+## Patch 0008 fields
+
+- Default R is 2 (`interleave` absent, `--interleave` not given).
+- `"frame_sampler": "ld" | "random" | "ld_fixed_jitter"` — how the R^2 lens / shutter samples change from frame to frame (`--frame-sampler` sets the default for all jobs; default `ld`). Unknown values are rejected and the job is skipped. Only interleaved jobs use it.
+  - `random` reproduces patch 0007 bit for bit: every frame draws its own Cranley–Patterson shift and shutter jitter from `splitmix64(frame_seed)`. Use it for the E0 cross-check against `shared_sample.py --sampler random`.
+  - `ld`: averaged frame `f = 0, 1, …, frames-1` (warm-up frames use `f = 0`) gets the CP shift `(sx, sy) = frac(f · (0.7548776662466927, 0.5698402909980532) + (ox, oy))` (R2 sequence) and the shutter strata `tt[k] = (k + o_f) / n`, `o_f = frac(f · 0.6180339887498949 + u_run)`; the within-cell lens jitter and the shutter permutation are still drawn from `splitmix64(frame_seed)` exactly as in `random`. The run offsets `(ox, oy, u_run)` are the first three `uniform()` of `splitmix64(uint32(seed))` with the job's `seed`.
+  - `ld_fixed_jitter` (experimental): `ld`, but the within-cell lens jitter is fixed for the run (second splitmix64 stream with state `uint64(ox · 2^53)`), so the lens samples of a class also form a shifted R2 sequence over frames. With plain `ld` the per-frame jitter keeps the lens samples of consecutive frames independent, so only the shutter dimension gains (`docs/math.md` Sec. 11.7).
+- Report fields added: `frame_sampler`, `frame_index` (per averaged frame, next to `frame_seeds`), `run_seed` (= `uint32(seed)`), `run_offsets` (`[ox, oy, u_run]`, doubles that round-trip exactly through the JSON); `effects` and `run_summary.json` also carry `frame_sampler`. `prototype/interleave.py::make_samples(R, aperture, frame_seeds[k], frame_index[k], run_offsets, frame_sampler)` replays every averaged frame bit for bit.
+- The viewer uses `f = settings.frame` and run offsets from a seed drawn at start-up (printed; `--sampler-seed N` fixes it).

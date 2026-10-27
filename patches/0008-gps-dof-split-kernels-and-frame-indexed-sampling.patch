@@ -1,0 +1,1341 @@
+From 7bb2fae375b6ea16514d61758cffdaa9b28f55ea Mon Sep 17 00:00:00 2001
+From: GuanChenhao323 <chengu323@gmail.com>
+Date: Mon, 26 Oct 2026 21:40:04 -0700
+Subject: [PATCH 8/8] gps-dof: split kernels and frame-indexed sampling
+
+Patch 0007 inlined six splatGaussianPointInterleaved<R, MOTION> bodies into
+splatGaussianPointsKernel: 152 registers instead of 51, the pinhole/moment
+path 65-70 % slower (A100). The likely cause is ptxas hoisting every
+class's mean and tile bounds out of the sample loop (not measured here).
+
+* Host-side dispatch: loadAndTransformGaussian, splatGaussianPoint and
+  splatGaussianPointsKernel are the patch-0006 code again;
+  preprocessGaussiansKernel<false> is the 0006 kernel. The interleaved path
+  has its own loadAndTransformGaussianInterleaved,
+  preprocessGaussiansKernel<true> and splatGaussianPointsKernelInterleaved<R,
+  MOTION> (R in {1, 2, 4}, MOTION = camera/object motion this frame; MOTION
+  kernels branch once on DoF). Under ENABLE_IMMEDIATE_SPLATTING the
+  interleaved preprocess never splats immediately (Gaussians go through the
+  interleaved splat kernel).
+* Class test first: q0 = base + L xy once per xy; per class only
+  q_s = q0 + off_s (explicit fmaf from the table) and floor(q_s) mod R via
+  __fadd_rd(v, 1.5 * 2^23) into an accept mask; only accepted classes
+  (~1 per xy) recompute q_s bit-identically and do mu_s, tile bounds, delta,
+  gaussian_value, 1/255, depth and atomicMin. MOTION && DoF && R = 4 keeps
+  the class test rolled.
+* Per-frame samples in __constant__ memory (InterleaveSamples: f * (a.x, -a.y)
+  and t_s, one cudaMemcpyToSymbolAsync per frame), out of CameraEffectsParams.
+* Frame-indexed low-discrepancy sampling (frame_sampler "ld", default): CP
+  shift = frac(f * (0.7548776662466927, 0.5698402909980532) + (ox, oy)),
+  shutter tt[k] = (k + frac(f * 0.6180339887498949 + u_run)) / n; jitter and
+  permutation from splitmix64(frame_seed) as in 0007. "random" = 0007 bit for
+  bit. Experimental "ld_fixed_jitter" also fixes the lens jitter per run
+  (plain "ld" cannot improve the lens dimension, see docs/math.md 11.7).
+  Headless: f = averaged-frame index, (ox, oy, u_run) = run_offsets(job
+  seed); report frame_sampler, frame_index, run_seed, run_offsets. Viewer:
+  f = settings.frame, run seed drawn at start-up (--sampler-seed).
+* Default R = 2 (settings, headless, GUI combo, CLI help); CLI
+  --frame-sampler ld|random|ld_fixed_jitter; GUI sampler combo.
+
+Verified: tests/cuda_syntax/check.sh (clang 18, host + sm_86 device passes,
+29 ok), also with -DENABLE_IMMEDIATE_SPLATTING -DENABLE_FREEZING_CULLING and
+a static_assert probe showing the <R, MOTION, DOF> instances are
+type-checked; diff against the 0006 file touches none of the v1 device
+functions / splat kernel. Host parity: tests/test_camera_effects_parity.py
+--require-twin (make_samples C++ vs spec and Python twin bit-exact for all
+three samplers, random == 0007; selfcheck of the new loop: union bounds,
+in-focus = pinhole, 0.995-1.000 accepted per xy, class means = 0007's to
+1e-7). Not compiled with nvcc and not run (no GPU here): register counts
+and timings to be measured.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G9jU7Lhnd9QRtAsHemza1Q
+---
+ src/core/menu.cpp                             |  11 +-
+ .../passes/gaussian_point_splatting.cu        | 603 +++++++++++-------
+ src/dof/camera_effects.cuh                    | 225 ++++++-
+ src/dof/headless_main.cu                      |  42 +-
+ src/main.cu                                   |   8 +
+ src/parse_args.cuh                            |  16 +
+ 6 files changed, 653 insertions(+), 252 deletions(-)
+
+diff --git a/src/core/menu.cpp b/src/core/menu.cpp
+index 16ff28d..2ec1a2d 100644
+--- a/src/core/menu.cpp
++++ b/src/core/menu.cpp
+@@ -171,7 +171,8 @@ void Menu::render(RenderSettings& settings) {
+                 fx.interleaved = (method == 0);
+             }
+             if (fx.interleaved) {
+-                static const char* kRItems[] = { "R = 1 (1 sample / frame)", "R = 2 (4 samples / frame)", "R = 4 (16 samples / frame)" };
++                // [gps-dof 0008] default R = 2
++                static const char* kRItems[] = { "R = 1 (1 sample / frame)", "R = 2 (4 samples / frame, default)", "R = 4 (16 samples / frame)" };
+                 static const int kRValues[] = { 1, 2, 4 };
+                 int r_idx = fx.interleave_R >= 4 ? 2 : (fx.interleave_R >= 2 ? 1 : 0);
+                 if (ImGui::Combo("Interleave R", &r_idx, kRItems, 3)) {
+@@ -179,6 +180,14 @@ void Menu::render(RenderSettings& settings) {
+                     changed = true;
+                 }
+                 ImGui::TextDisabled("Sub-pixel (x, y) uses lens/shutter sample (x mod R) + R (y mod R).");
++                // [gps-dof 0008] frame-to-frame sampling of the R^2 samples
++                static const char* kSamplerItems[] = { "Low-discrepancy over frames (default)", "Independent per frame (0007)",
++                    "Low-discrepancy, fixed lens jitter (experimental)" };
++                int sampler_idx = fx.frame_sampler; // GPSDOF_SAMPLER_LD = 0, _RANDOM = 1, _LD_FIXED_JITTER = 2
++                if (ImGui::Combo("Frame sampler", &sampler_idx, kSamplerItems, 3)) {
++                    fx.frame_sampler = sampler_idx;
++                    changed = true;
++                }
+                 if (fx.dof_enabled) ImGui::TextDisabled("Hierarchical culling is bypassed under interleaved DoF.");
+             }
+             else {
+diff --git a/src/core/rendering/passes/gaussian_point_splatting.cu b/src/core/rendering/passes/gaussian_point_splatting.cu
+index 713c701..ef87eb7 100644
+--- a/src/core/rendering/passes/gaussian_point_splatting.cu
++++ b/src/core/rendering/passes/gaussian_point_splatting.cu
+@@ -34,15 +34,11 @@ __device__ __forceinline__ bool loadAndTransformGaussian(
+ 	float& det,
+ 	float& view_z,
+ 	float& alpha_scale,
+-	float& alpha_cutoff,
+-	bool& interleave_active,
+-	glm::vec2& p_open,
+-	float& depth_open
++	float& alpha_cutoff
+ ) {
+ 	gaussianGeometry = scene.get_gaussian_transform(g_i);
+ 	alpha_scale = 1.0f;
+ 	alpha_cutoff = GPSDOF_ALPHA_CUTOFF;
+-	interleave_active = false;
+ 
+ 	// [gps-dof] object motion: the rendered (shutter-close) state is mean + offset_close.
+ 	glm::vec3 mean_open = gaussianGeometry.mean;
+@@ -75,44 +71,9 @@ __device__ __forceinline__ bool loadAndTransformGaussian(
+ 
+ 	pixel_mean = (glm::vec2(proj_mean.x, proj_mean.y) * 0.5f + glm::vec2(0.5f))
+ 		* glm::vec2(up_width, up_height);
+-	p_open = pixel_mean;
+-	depth_open = -view_z;
+-
+-	const bool fx_on = camFx.dof_enabled || camFx.camera_motion_enabled || moving;
+-
+-	// [gps-dof 0007] interleaved lens/shutter sampling: keep the PINHOLE footprint
+-	// (mu, Sigma, det, alpha, 1/255 cutoff) and only report the shutter-open position and
+-	// depth; splatGaussianPoint moves the mean per class. Bounds = union over all classes.
+-	if (fx_on && camFx.interleaved) {
+-		interleave_active = true;
+-		if (camFx.camera_motion_enabled || moving) {
+-			const glm::mat4& vp_open = camFx.camera_motion_enabled ? camFx.vp_open : vpMatrix;
+-			const glm::vec4 c = vp_open * glm::vec4(mean_open, 1.0f);
+-			if (c.w > 1e-6f) { // GL perspective: clip w = positive view depth
+-				const glm::vec2 po = (glm::vec2(c.x, c.y) / c.w * 0.5f + glm::vec2(0.5f)) * glm::vec2(up_width, up_height);
+-				glm::vec2 d = pixel_mean - po;
+-				float dz = -view_z - c.w;
+-				if (camFx.motion_max > 0.0f) { // same clamp as v1, applied to the 3D segment
+-					const float len = sqrtf(d.x * d.x + d.y * d.y);
+-					if (len > camFx.motion_max) {
+-						const float k = camFx.motion_max / len;
+-						d *= k;
+-						dz *= k;
+-					}
+-				}
+-				p_open = pixel_mean - d;
+-				depth_open = fmaxf(-view_z - dz, 0.2f); // same near limit as the shutter-close test
+-			}
+-		}
+-		const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
+-			ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
+-		glm::vec2 lo, hi;
+-		GpsDof::interleaved_union_box(camFx, p_open, pixel_mean, depth_open, -view_z, ext, lo, hi);
+-		return GpsDof::tile_bounds(lo, hi, up_width, up_height, p_min_bounds, p_max_bounds);
+-	}
+ 
+-	// [gps-dof] v1 baseline: replace (mu, Sigma, alpha) by the defocus/motion-blurred footprint.
+-	if (fx_on) {
++	// [gps-dof] replace (mu, Sigma, alpha) by the defocus/motion-blurred footprint.
++	if (camFx.dof_enabled || camFx.camera_motion_enabled || moving) {
+ 		glm::vec2 motion(0.0f);
+ 		if (camFx.camera_motion_enabled || moving) {
+ 			glm::vec2 p_open;
+@@ -129,140 +90,97 @@ __device__ __forceinline__ bool loadAndTransformGaussian(
+ 	return true;
+ }
+ 
+-// [gps-dof 0007] Interleaved lens/shutter sampling (docs/math.md Sec. 11).
+-// Every standard-normal pair xy drawn by GPS is tried against all R^2 classes: class s
+-// proposes pixel_s = floor(mu_s + L xy), where mu_s is the mean of the pinhole Gaussian
+-// seen through lens sample a_s at shutter time t_s, and accepts only if pixel_s belongs to
+-// class s. Bounds, delta, the 1/255 cutoff and the depth are those of the Gaussian with
+-// mean mu_s, i.e. inside class s this is exactly GPS's pinhole splat for the camera moved
+-// by a_s (the shared-sample estimator). Expected accepted candidates per xy ~ 1.
+-// R and MOTION are template parameters so the class loop is fully unrolled: lens[s] and
+-// shutter[s] are then constant-index reads of the kernel parameter (no local-memory copy
+-// of camFx), and R == 1 hoists the single candidate's mean and bounds out of the loop.
+-template<int R, bool MOTION>
+-__device__ __forceinline__ void splatGaussianPointInterleaved(
+-	const uint64_t color,
+-	const float opacity,
+-	const uint32_t num_points,
+-	uint64_t* __restrict__ imageBuffer,
+-	uint2& seed,
+-	const glm::vec2& p_close,
+-	const glm::vec2& p_open,
+-	const float depth_close,
+-	const float depth_open,
+-	const glm::vec3& cov2d,
+-	const float det,
++// [gps-dof 0008] Interleaved counterpart of loadAndTransformGaussian (used only by the
++// interleaved kernels; the v1 function above is the patch-0006 code, untouched).
++// Keeps the PINHOLE footprint (mu, Sigma, det; alpha and the 1/255 cutoff are not touched)
++// and reports the shutter-open position and depth; the splat moves the mean per class.
++// The bounds are the union over all classes. Gaussians without any effect (object motion
++// on, outside the AABB, no DoF / camera motion) get the pinhole bounds.
++__device__ __forceinline__ bool loadAndTransformGaussianInterleaved(
++	const GPUGaussianScene& scene,
++	const uint32_t g_i,
++	const glm::mat4& vpMatrix,
++	const glm::mat4& vMatrix,
++	const glm::vec2& tan_fov,
++	const glm::vec2& focal,
+ 	const int up_width,
+ 	const int up_height,
+-	const int numPasses,
+-	const float near_plane,
+-	const float far_plane,
+-	const bool use_unbiased_2d_splatting,
+-	const int K,
+-	const CameraEffectsParams& camFx
++	const int supersampling_factor,
++	const CameraEffectsParams& camFx,
++	GaussianGeometry& gaussianGeometry,
++	glm::vec4& proj_mean,
++	glm::vec2& pixel_mean,
++	glm::vec3& cov2d,
++	glm::ivec2& p_min_bounds,
++	glm::ivec2& p_max_bounds,
++	float& det,
++	float& view_z,
++	glm::vec2& p_open,
++	float& depth_open
+ ) {
+-	static_assert(R == 1 || R == 2 || R == 4, "R must be 1, 2 or 4");
+-	constexpr int N = R * R;
++	gaussianGeometry = scene.get_gaussian_transform(g_i);
+ 
+-	const glm::vec3 conic = CudaMath::conic(glm::vec3{ cov2d.x, cov2d.y, cov2d.z }, 1.0f / det);
+-	const float c0 = __fsqrt_rn(cov2d.x);
+-	const float c1 = cov2d.y / c0;
+-	const float c2 = __fsqrt_rn(cov2d.z - c1 * c1);
+-	// identical to compute2DGaussianBounds3DGS's extent, so per-class bounds = pinhole bounds at mu_s
+-	const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
+-		ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++	// [gps-dof] object motion: the rendered (shutter-close) state is mean + offset_close.
++	glm::vec3 mean_open = gaussianGeometry.mean;
++	const bool moving = camFx.object_motion_enabled &&
++		GpsDof::in_aabb(gaussianGeometry.mean, camFx.object_aabb_min, camFx.object_aabb_max);
++	if (moving) {
++		mean_open = gaussianGeometry.mean + camFx.object_offset_open;
++		gaussianGeometry.mean += camFx.object_offset_close;
++	}
+ 
+-	const float g_max = GpsDof::defocus_g_max(camFx);
+-	const float inv_zf = 1.0f / camFx.focus_distance;
+-	const glm::vec2 motion = p_close - p_open;
+-	const float dz = depth_close - depth_open;
+-	// without motion all classes share the depth and the defocus factor of the Gaussian
+-	const glm::vec2 fg = camFx.focal * fminf(fmaxf(inv_zf - 1.0f / depth_close, -g_max), g_max);
+-	const uint64_t depth_bits_close = CudaMath::convert_view_depth(depth_close, near_plane, far_plane) << DEPTH_SHIFT;
++	glm::vec3 view_mean = CudaMath::transformPoint4x3(gaussianGeometry.mean, vMatrix);
++	view_z = view_mean.z;
++	if (-view_z <= 0.2f) {
++		return false;
++	}
+ 
+-	// mean and depth of the virtual pinhole Gaussian of class s
+-	// (= GpsDof::shifted_mean(lerp(p_open, p_close, t_s), z_s, z_f, focal, gps_pixel_lens(s), g_max))
+-	auto class_mean = [&](const int s, glm::vec2& m, float& z) {
+-		if constexpr (MOTION) {
+-			const float t = camFx.shutter[s];
+-			z = depth_open + t * dz;
+-			const float g = fminf(fmaxf(inv_zf - 1.0f / z, -g_max), g_max);
+-			m = p_open + t * motion + camFx.focal * GpsDof::gps_pixel_lens(camFx, s) * g;
+-		}
+-		else {
+-			z = depth_close;
+-			m = p_close + fg * GpsDof::gps_pixel_lens(camFx, s);
+-		}
+-	};
++	proj_mean = vpMatrix * glm::vec4(gaussianGeometry.mean, 1.0f);
++	proj_mean *= 1.0f / proj_mean.w;
+ 
+-	// GPS's per-sample tests and the depth-tested write, for the pinhole Gaussian with mean m
+-	auto splat_at = [&](const glm::vec2& m, const glm::ivec2& bmin, const glm::ivec2& bmax,
+-		const uint64_t depth_bits, const int x, const int y, const int pass) {
+-		if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return;
+-		const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+-		const float alpha = opacity * CudaMath::gaussian_value(conic, delta);
+-		if (alpha < GPSDOF_ALPHA_CUTOFF) return; // pinhole cutoff: no scaling when interleaved
+-		const int index = posToMemory(x, y, pass, numPasses, up_width, up_height);
+-		if (imageBuffer[index] <= depth_bits) return;
+-		if (use_unbiased_2d_splatting) {
+-			atomicMin(reinterpret_cast<unsigned long long*>(&imageBuffer[index]),
+-				static_cast<unsigned long long>(depth_bits | color));
+-		}
+-		else {
+-			atomicAddColor(&imageBuffer[index], depth_bits | color, true);
+-		}
+-	};
++	if (proj_mean.z < -1.0f || proj_mean.z > 1.0f) return false;
+ 
+-	// R == 1: one candidate, always in class 0 -> everything per Gaussian is hoisted
+-	glm::vec2 m0(0.0f);
+-	glm::ivec2 bmin0(0), bmax0(0);
+-	uint64_t depth_bits0 = depth_bits_close;
+-	bool visible0 = true;
+-	if constexpr (N == 1) {
+-		float z0;
+-		class_mean(0, m0, z0);
+-		visible0 = GpsDof::tile_bounds(m0 - ext, m0 + ext, up_width, up_height, bmin0, bmax0);
+-		if constexpr (MOTION) depth_bits0 = CudaMath::convert_view_depth(z0, near_plane, far_plane) << DEPTH_SHIFT;
+-		if (!visible0) return;
++	glm::mat3 cov = CudaMath::scale_rot_to_cov(gaussianGeometry.scale, gaussianGeometry.quat);
++	cov2d = CudaMath::computeCov2D(vMatrix, cov, gaussianGeometry.mean, tan_fov, focal);
++	cov2d += glm::vec3{ 0.3f * supersampling_factor * supersampling_factor, 0.0f, 0.3f * supersampling_factor * supersampling_factor };
++
++	det = cov2d.x * cov2d.z - cov2d.y * cov2d.y;
++	if (det <= 0.0f) {
++		return false;
+ 	}
+ 
+-	for (uint32_t pt = 0; pt < num_points; ++pt) {
+-		for (int p = 0; p < numPasses * K; ++p) {
+-			float2 u = Random::pcg2d(seed);
+-			float2 xy;
+-			if (use_unbiased_2d_splatting) {
+-				xy = Random::correctedBoxMuller(u.x, u.y, opacity);
+-			}
+-			else {
+-				xy = Random::boxMuller(u.x, u.y);
+-			}
+-			const glm::vec2 off(c0 * xy.x, c1 * xy.x + c2 * xy.y);
+-			const int pass = p / K;
++	pixel_mean = (glm::vec2(proj_mean.x, proj_mean.y) * 0.5f + glm::vec2(0.5f))
++		* glm::vec2(up_width, up_height);
++	p_open = pixel_mean;
++	depth_open = -view_z;
+ 
+-			if constexpr (N == 1) {
+-				const glm::vec2 q = glm::floor(m0 + off);
+-				splat_at(m0, bmin0, bmax0, depth_bits0, static_cast<int>(q.x), static_cast<int>(q.y), pass);
+-			}
+-			else {
+-#pragma unroll
+-				for (int s = 0; s < N; ++s) {
+-					glm::vec2 m;
+-					float z;
+-					class_mean(s, m, z);
+-					const glm::vec2 q = glm::floor(m + off);
+-					const int x = static_cast<int>(q.x);
+-					const int y = static_cast<int>(q.y);
+-					// == GpsDof::class_of(x, y, R); R is a power of two, & is mod R also for x < 0
+-					if ((x & (R - 1)) + R * (y & (R - 1)) != s) continue;
+-					glm::ivec2 bmin, bmax;
+-					if (!GpsDof::tile_bounds(m - ext, m + ext, up_width, up_height, bmin, bmax)) continue;
+-					const uint64_t depth_bits = MOTION
+-						? (CudaMath::convert_view_depth(z, near_plane, far_plane) << DEPTH_SHIFT) : depth_bits_close;
+-					splat_at(m, bmin, bmax, depth_bits, x, y, pass);
++	if (!(camFx.dof_enabled || camFx.camera_motion_enabled || moving))
++		return CudaMath::compute2DGaussianBounds3DGS(p_min_bounds, p_max_bounds, { up_width, up_height }, cov2d, pixel_mean);
++
++	if (camFx.camera_motion_enabled || moving) {
++		const glm::mat4& vp_open = camFx.camera_motion_enabled ? camFx.vp_open : vpMatrix;
++		const glm::vec4 c = vp_open * glm::vec4(mean_open, 1.0f);
++		if (c.w > 1e-6f) { // GL perspective: clip w = positive view depth
++			const glm::vec2 po = (glm::vec2(c.x, c.y) / c.w * 0.5f + glm::vec2(0.5f)) * glm::vec2(up_width, up_height);
++			glm::vec2 d = pixel_mean - po;
++			float dz = -view_z - c.w;
++			if (camFx.motion_max > 0.0f) { // same clamp as v1, applied to the 3D segment
++				const float len = sqrtf(d.x * d.x + d.y * d.y);
++				if (len > camFx.motion_max) {
++					const float k = camFx.motion_max / len;
++					d *= k;
++					dz *= k;
+ 				}
+ 			}
++			p_open = pixel_mean - d;
++			depth_open = fmaxf(-view_z - dz, 0.2f); // same near limit as the shutter-close test
+ 		}
+ 	}
++	const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
++		ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++	glm::vec2 lo, hi;
++	GpsDof::interleaved_union_box(camFx, p_open, pixel_mean, depth_open, -view_z, ext, lo, hi);
++	return GpsDof::tile_bounds(lo, hi, up_width, up_height, p_min_bounds, p_max_bounds);
+ }
+ 
+ __device__ __forceinline__ void splatGaussianPoint(
+@@ -286,32 +204,9 @@ __device__ __forceinline__ void splatGaussianPoint(
+ 	const bool reduce_point_count,
+ 	const int supersampling_factor,
+ 	const float opacity_scale,
+-	const float alpha_cutoff,
+-	const CameraEffectsParams& camFx,
+-	const bool interleave_active,
+-	const glm::vec2& p_open,
+-	const float depth_open
++	const float alpha_cutoff
+ ) {
+ 	uint64_t color = scene.get_color(g_i);
+-
+-	// [gps-dof 0007] interleaved classes (pinhole opacity, opacity_scale == 1, cutoff 1/255)
+-	if (interleave_active) {
+-		const float op = scene.get_opacity(g_i);
+-		int Kc = supersampling_factor * supersampling_factor * POINTS_PER_KERNEL;
+-		if (!reduce_point_count) Kc = 1;
+-		const bool motion = (p_open.x != pixel_mean.x) || (p_open.y != pixel_mean.y) || (depth_open != -view_z);
+-#define GPSDOF_SPLAT_IL(RR, MM) splatGaussianPointInterleaved<RR, MM>(color, op, num_points, imageBuffer, seed, \
+-			pixel_mean, p_open, -view_z, depth_open, cov2d, det, up_width, up_height, numPasses, \
+-			near_plane, far_plane, use_unbiased_2d_splatting, Kc, camFx)
+-		switch (camFx.R) {
+-		case 4: if (motion) GPSDOF_SPLAT_IL(4, true); else GPSDOF_SPLAT_IL(4, false); break;
+-		case 2: if (motion) GPSDOF_SPLAT_IL(2, true); else GPSDOF_SPLAT_IL(2, false); break;
+-		default: if (motion) GPSDOF_SPLAT_IL(1, true); else GPSDOF_SPLAT_IL(1, false); break;
+-		}
+-#undef GPSDOF_SPLAT_IL
+-		return;
+-	}
+-
+ 	// [gps-dof] alpha_b = alpha * opacity_scale (opacity_scale == 1 without blur)
+ 	float opacity = scene.get_opacity(g_i) * opacity_scale;
+ 
+@@ -367,10 +262,170 @@ __device__ __forceinline__ void splatGaussianPoint(
+ 	}
+ }
+ 
++// --------------------------------------
++// [gps-dof 0008] Interleaved lens/shutter sampling (docs/math.md Sec. 11, docs/gps_notes.md)
++// --------------------------------------
++
++// This frame's class table (f_px-scaled lens offsets, shutter times). Uploaded once per frame
++// by GaussianPointSplatting::render (cudaMemcpyToSymbolAsync); only the interleaved kernels
++// read it. Per-class values are constant-bank operands, never per-thread registers.
++__constant__ InterleaveSamples c_interleaveSamples;
++
++// Every standard-normal pair xy drawn by GPS is tried against all R^2 classes, cheapest test
++// first:
++//   q0  = base + L xy                         once per xy (base = p_close, or p_open under motion)
++//   q_s = floor(q0 + off_s)                   per class: 2 fmaf (4 under motion), only mod R needed:
++//   accept s iff class_of(q_s) == s           2 FADD.RM (floor_low_bits) + LOP3/ISETP, bit mask
++// and only for the accepted classes (1.0007 per xy on average) the per-class mean mu_s, the
++// tile-aligned 3-sigma bounds of the pinhole Gaussian at mu_s, delta, gaussian_value, the
++// 1/255 cutoff, the depth and the atomicMin. off_s = lens_px_s * g (+ t_s (p_close - p_open)
++// under motion, with g = g(z_s)) comes from the __constant__ table on the fly; see
++// GpsDof::class_point. Inside class s this is exactly GPS's pinhole splat of the Gaussian
++// with mean mu_s, i.e. the shared-sample estimator for lens sample a_s / shutter time t_s.
++//
++// Register budget (docs/gps_notes.md): the class-test loop keeps q0 (2), the mask (1) and
++// g (1) live; the per-class products are inside fmaf (not hoistable), lens_px / t are
++// constant-bank operands. The accept loop indexes the table with the dynamic class s, so the
++// R^2 per-class means / bounds cannot be hoisted out of the sample loop (patch 0007's LICM
++// of those values was what took the kernel to 152 registers). MOTION && DOF && R == 4 does
++// not unroll the class test (16 per-class depths g(z_s) would otherwise be hoistable).
++template<int R, bool MOTION, bool DOF>
++__device__ __forceinline__ void splatGaussianPointInterleaved(
++	const uint64_t color,
++	const float opacity,
++	const uint32_t num_points,
++	uint64_t* __restrict__ imageBuffer,
++	uint2& seed,
++	const glm::vec2& p_close,
++	const glm::vec2& p_open,
++	const float depth_close,
++	const float depth_open,
++	const glm::vec3& cov2d,
++	const float det,
++	const int up_width,
++	const int up_height,
++	const int numPasses,
++	const float near_plane,
++	const float far_plane,
++	const bool use_unbiased_2d_splatting,
++	const int K,
++	const CameraEffectsParams& camFx
++) {
++	static_assert(R == 1 || R == 2 || R == 4, "R must be 1, 2 or 4");
++	static_assert(MOTION || DOF, "without motion the interleaved path needs DoF");
++	constexpr int N = R * R;
++	constexpr int CLASS_TEST_UNROLL = (MOTION && DOF && R == 4) ? 1 : N;
++
++	const glm::vec3 conic = CudaMath::conic(glm::vec3{ cov2d.x, cov2d.y, cov2d.z }, 1.0f / det);
++	const float c0 = __fsqrt_rn(cov2d.x);
++	const float c1 = cov2d.y / c0;
++	const float c2 = __fsqrt_rn(cov2d.z - c1 * c1);
++	// identical to compute2DGaussianBounds3DGS's extent, so per-class bounds = pinhole bounds at mu_s
++	const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
++		ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++
++	const float g_max = GpsDof::defocus_g_max(camFx);
++	const float inv_zf = 1.0f / camFx.focus_distance;
++	const glm::vec2 base = MOTION ? p_open : p_close;
++	const glm::vec2 motion = MOTION ? p_close - p_open : glm::vec2(0.0f);
++	const float dz = MOTION ? depth_close - depth_open : 0.0f;
++	// without motion all classes share the depth and the defocus factor of the Gaussian
++	const float g = (!MOTION && DOF) ? GpsDof::defocus_g(inv_zf, depth_close, g_max) : 0.0f;
++	const uint64_t depth_bits_close = CudaMath::convert_view_depth(depth_close, near_plane, far_plane) << DEPTH_SHIFT;
++
++	// point b moved by the offset of class s (s may be a run-time value: table lookups)
++	auto class_point = [&](const int s, const glm::vec2& b) {
++		return GpsDof::class_point<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++			c_interleaveSamples.shutter[s], b, g, motion, depth_open, dz, inv_zf, g_max);
++	};
++
++	// GPS's per-sample tests and the depth-tested write, for the pinhole Gaussian with mean m
++	auto splat_at = [&](const glm::vec2& m, const glm::ivec2& bmin, const glm::ivec2& bmax,
++		const uint64_t depth_bits, const int x, const int y, const int pass) {
++		if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return;
++		const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
++		const float alpha = opacity * CudaMath::gaussian_value(conic, delta);
++		if (alpha < GPSDOF_ALPHA_CUTOFF) return; // pinhole cutoff: no scaling when interleaved
++		const int index = posToMemory(x, y, pass, numPasses, up_width, up_height);
++		if (imageBuffer[index] <= depth_bits) return;
++		if (use_unbiased_2d_splatting) {
++			atomicMin(reinterpret_cast<unsigned long long*>(&imageBuffer[index]),
++				static_cast<unsigned long long>(depth_bits | color));
++		}
++		else {
++			atomicAddColor(&imageBuffer[index], depth_bits | color, true);
++		}
++	};
++
++	// R == 1: one candidate, always in class 0 -> mean, bounds and depth hoisted per Gaussian
++	glm::vec2 m0(0.0f);
++	glm::ivec2 bmin0(0), bmax0(0);
++	uint64_t depth_bits0 = depth_bits_close;
++	if constexpr (N == 1) {
++		m0 = class_point(0, base);
++		if (!GpsDof::tile_bounds(m0 - ext, m0 + ext, up_width, up_height, bmin0, bmax0)) return;
++		if constexpr (MOTION)
++			depth_bits0 = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[0], depth_open, dz),
++				near_plane, far_plane) << DEPTH_SHIFT;
++	}
++
++	for (uint32_t pt = 0; pt < num_points; ++pt) {
++		for (int p = 0; p < numPasses * K; ++p) {
++			float2 u = Random::pcg2d(seed);
++			float2 xy;
++			if (use_unbiased_2d_splatting) {
++				xy = Random::correctedBoxMuller(u.x, u.y, opacity);
++			}
++			else {
++				xy = Random::boxMuller(u.x, u.y);
++			}
++			const int pass = p / K;
++
++			if constexpr (N == 1) {
++				const glm::vec2 q = glm::floor(glm::vec2(m0.x + c0 * xy.x, m0.y + c1 * xy.x + c2 * xy.y));
++				splat_at(m0, bmin0, bmax0, depth_bits0, static_cast<int>(q.x), static_cast<int>(q.y), pass);
++			}
++			else {
++				// pinhole sample position of the class base, computed once per xy
++				const glm::vec2 q0(base.x + c0 * xy.x, base.y + c1 * xy.x + c2 * xy.y);
++
++				// (1) class test only: which classes s have floor(q0 + off_s) in class s?
++				uint32_t accepted = 0u;
++#pragma unroll (CLASS_TEST_UNROLL)
++				for (int s = 0; s < N; ++s) {
++					const glm::vec2 q = class_point(s, q0);
++					const int cls = GpsDof::class_of_pow2<R>(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y));
++					accepted |= (cls == s ? 1u : 0u) << s;
++				}
++
++				// (2) the full pinhole splat, only for the accepted classes (~1 per xy)
++				while (accepted != 0u) {
++					const int s = __ffs(accepted) - 1;
++					accepted &= accepted - 1u;
++					const glm::vec2 q = class_point(s, q0); // bit-identical to the class test
++					const int x = GpsDof::floor_to_int(q.x);
++					const int y = GpsDof::floor_to_int(q.y);
++					const glm::vec2 m = class_point(s, base);
++					glm::ivec2 bmin, bmax;
++					if (!GpsDof::tile_bounds(m - ext, m + ext, up_width, up_height, bmin, bmax)) continue;
++					uint64_t depth_bits = depth_bits_close;
++					if constexpr (MOTION)
++						depth_bits = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[s], depth_open, dz),
++							near_plane, far_plane) << DEPTH_SHIFT;
++					splat_at(m, bmin, bmax, depth_bits, x, y, pass);
++				}
++			}
++		}
++	}
++}
++
+ // --------------------------------------
+ // Preprocess kernel and wrapper
+ // --------------------------------------
+ 
++// [gps-dof 0008] INTERLEAVED = false is the patch-0006 kernel; true uses the interleaved transform
++// (pinhole footprint, union bounds) and never splats immediately (see below).
++template<bool INTERLEAVED>
+ __global__ void preprocessGaussiansKernel(
+ 	GPUGaussianScene scene,
+ 	const bool onlyPreviouslyOccludedGaussians,
+@@ -435,24 +490,37 @@ __global__ void preprocessGaussiansKernel(
+ 		glm::ivec2 p_min_bounds, p_max_bounds;
+ 		float det, view_z;
+ 		float alpha_scale, alpha_cutoff;
+-		bool interleave_active;
+-		glm::vec2 p_open;
+-		float depth_open;
+-
+-		if (!loadAndTransformGaussian(
+-			scene, idx, vpMatrix, vMatrix, tan_fov, focal,
+-			up_width, up_height, supersampling_factor, camFx,
+-			gaussianGeometry, proj_mean, pixel_mean, cov2d,
+-			p_min_bounds, p_max_bounds, det, view_z,
+-			alpha_scale, alpha_cutoff,
+-			interleave_active, p_open, depth_open))
+-		{
+-			break;
++
++		if constexpr (INTERLEAVED) {
++			// [gps-dof 0008] pinhole footprint and opacity; bounds = union over all classes
++			glm::vec2 p_open;
++			float depth_open;
++			alpha_scale = 1.0f;
++			alpha_cutoff = GPSDOF_ALPHA_CUTOFF;
++			if (!loadAndTransformGaussianInterleaved(
++				scene, idx, vpMatrix, vMatrix, tan_fov, focal,
++				up_width, up_height, supersampling_factor, camFx,
++				gaussianGeometry, proj_mean, pixel_mean, cov2d,
++				p_min_bounds, p_max_bounds, det, view_z,
++				p_open, depth_open))
++			{
++				break;
++			}
++		}
++		else {
++			if (!loadAndTransformGaussian(
++				scene, idx, vpMatrix, vMatrix, tan_fov, focal,
++				up_width, up_height, supersampling_factor, camFx,
++				gaussianGeometry, proj_mean, pixel_mean, cov2d,
++				p_min_bounds, p_max_bounds, det, view_z,
++				alpha_scale, alpha_cutoff))
++			{
++				break;
++			}
+ 		}
+-		// [gps-dof] v1: alpha_b drives the point count (Li2 correction); interleaved: alpha_scale == 1
+-		opacity *= alpha_scale;
++		opacity *= alpha_scale; // [gps-dof] alpha_b drives the point count (Li2 correction); interleaved: 1
+ 
+-		// Frustum culling (interleaved: p_min/p_max_bounds are the union over all classes)
++		// Frustum culling
+ 		if (p_min_bounds.x >= up_width || p_min_bounds.y >= up_height || p_max_bounds.x < 0 || p_max_bounds.y < 0) {
+ 			break;
+ 		}
+@@ -506,16 +574,18 @@ __global__ void preprocessGaussiansKernel(
+ #endif
+ 
+ #ifdef  ENABLE_IMMEDIATE_SPLATTING
+-		if (num_points <= immediate_splat_threshold) {
++		// [gps-dof 0008] interleaved: no immediate splat. Inlining the R^2 class loop here would put the
++		// interleaved register footprint into the preprocess kernel; Gaussians below the threshold go
++		// through the normal (interleaved) splat kernel instead.
++		if (!INTERLEAVED && num_points <= immediate_splat_threshold) {
+ 			// Inline splat small point counts to save global memory and future kernel execution
+-			splatGaussianPoint(
++			if constexpr (!INTERLEAVED) splatGaussianPoint(
+ 				idx, num_points, scene, imageBuffer, seed,
+ 				pixel_mean, cov2d, p_min_bounds, p_max_bounds,
+ 				det, view_z, up_width, up_height, numPasses,
+ 				near_plane, far_plane, use_unbiased_2d_splatting,
+ 				reduce_point_count, supersampling_factor,
+-				alpha_scale, alpha_cutoff,
+-				camFx, interleave_active, p_open, depth_open
++				alpha_scale, alpha_cutoff
+ 			);
+ 
+ 			// Set pointcount to 0 so the points WorkloadDistributor skips it later
+@@ -571,7 +641,8 @@ static void launch_preprocessKernel(GPUGaussianScene& scene, const bool onlyPrev
+ 	const bool reduce_point_count,
+ 	const int supersampling_factor,
+ 	const int immediate_splat_threshold,
+-	const CameraEffectsParams& camFx)
++	const CameraEffectsParams& camFx,
++	const bool interleaved)
+ {
+ #ifndef ENABLE_FREEZING_CULLING
+ 	WEIGHT_MASK_TYPE* d_gaussianWeightFrameMask = nullptr;
+@@ -581,7 +652,9 @@ static void launch_preprocessKernel(GPUGaussianScene& scene, const bool onlyPrev
+ 	int blockSize = 256;
+ 	dim3 grid = makeGrid1D(numGaussians, blockSize);
+ 
+-	KERNEL_LAUNCH(preprocessGaussiansKernel, grid, blockSize,
++	// [gps-dof 0008] host-side dispatch: the pinhole / moment kernel is the patch-0006 code
++	auto kernel = interleaved ? preprocessGaussiansKernel<true> : preprocessGaussiansKernel<false>;
++	KERNEL_LAUNCH(kernel, grid, blockSize,
+ 		scene,
+ 		onlyPreviouslyOccludedGaussians,
+ 		d_gaussianPointWeights,
+@@ -654,9 +727,6 @@ __global__ void splatGaussianPointsKernel(
+ 	glm::ivec2 p_min_bounds, p_max_bounds;
+ 	float det, view_z;
+ 	float alpha_scale, alpha_cutoff;
+-	bool interleave_active;
+-	glm::vec2 p_open;
+-	float depth_open;
+ 
+ 	// [gps-dof] the footprint is recomputed per point thread, exactly as in preprocessing
+ 	if (!loadAndTransformGaussian(
+@@ -664,8 +734,7 @@ __global__ void splatGaussianPointsKernel(
+ 		up_width, up_height, supersampling_factor, camFx,
+ 		gaussianGeometry, proj_mean, pixel_mean, cov2d,
+ 		p_min_bounds, p_max_bounds, det, view_z,
+-		alpha_scale, alpha_cutoff,
+-		interleave_active, p_open, depth_open))
++		alpha_scale, alpha_cutoff))
+ 	{
+ 		return;
+ 	}
+@@ -676,11 +745,80 @@ __global__ void splatGaussianPointsKernel(
+ 		det, view_z, up_width, up_height, numPasses,
+ 		near_plane, far_plane, use_unbiased_2d_splatting,
+ 		reduce_point_count, supersampling_factor,
+-		alpha_scale, alpha_cutoff,
+-		camFx, interleave_active, p_open, depth_open
++		alpha_scale, alpha_cutoff
+ 	);
+ }
+ 
++// [gps-dof 0008] Interleaved splat kernels, one instance per (R, MOTION), picked on the host.
++// MOTION = camera or object motion blur this frame (non-moving Gaussians then have
++// p_open == p_close and dz == 0, which reproduces the static class means exactly). Without
++// DoF (motion blur only) the lens table is zero and the DOF = false body skips g(z_s).
++template<int R, bool MOTION>
++__global__ void splatGaussianPointsKernelInterleaved(
++	const GPUGaussianScene scene,
++	const uint32_t* __restrict__ d_gaussian_indices,
++	uint64_t* __restrict__ depthBuffer,
++	const glm::mat4 vpMatrix,
++	const glm::mat4 vMatrix,
++	const glm::mat4 camMatrix,
++	const glm::vec2 tan_fov,
++	const glm::vec2 focal,
++	const int up_width,
++	const int up_height,
++	const int numPasses,
++	const int frame_seed,
++	const int numPoints,
++	const float near_plane,
++	const float far_plane,
++	const bool use_unbiased_2d_splatting,
++	const bool reduce_point_count,
++	const int supersampling_factor,
++	const CameraEffectsParams camFx
++) {
++	int idx = blockIdx.x * blockDim.x + threadIdx.x;
++	if (idx >= numPoints) return;
++
++	uint2 seed = Random::makeSeed(idx, frame_seed);
++	uint32_t g_i = d_gaussian_indices[idx];
++
++	GaussianGeometry gaussianGeometry;
++	glm::vec4 proj_mean;
++	glm::vec2 pixel_mean;
++	glm::vec3 cov2d;
++	glm::ivec2 p_min_bounds, p_max_bounds;
++	float det, view_z;
++	glm::vec2 p_open;
++	float depth_open;
++
++	// the footprint is recomputed per point thread, exactly as in preprocessing
++	if (!loadAndTransformGaussianInterleaved(
++		scene, g_i, vpMatrix, vMatrix, tan_fov, focal,
++		up_width, up_height, supersampling_factor, camFx,
++		gaussianGeometry, proj_mean, pixel_mean, cov2d,
++		p_min_bounds, p_max_bounds, det, view_z,
++		p_open, depth_open))
++	{
++		return;
++	}
++
++	const uint64_t color = scene.get_color(g_i);
++	const float opacity = scene.get_opacity(g_i); // pinhole opacity (no alpha_scale when interleaved)
++	int K = supersampling_factor * supersampling_factor * POINTS_PER_KERNEL;
++	if (!reduce_point_count) K = 1;
++
++#define GPSDOF_SPLAT_IL(DD) splatGaussianPointInterleaved<R, MOTION, DD>(color, opacity, 1, depthBuffer, seed, \
++		pixel_mean, p_open, -view_z, depth_open, cov2d, det, up_width, up_height, numPasses, \
++		near_plane, far_plane, use_unbiased_2d_splatting, K, camFx)
++	if constexpr (MOTION) {
++		if (camFx.dof_enabled) GPSDOF_SPLAT_IL(true);
++		else GPSDOF_SPLAT_IL(false);
++	}
++	else {
++		GPSDOF_SPLAT_IL(true);
++	}
++#undef GPSDOF_SPLAT_IL
++}
++
+ static void launch_splatPointsKernel(GPUGaussianScene& scene,
+ 	WorkloadDistributor* pointsWorkload,
+ 	uint64_t* d_imageBuffer,
+@@ -699,14 +837,26 @@ static void launch_splatPointsKernel(GPUGaussianScene& scene,
+ 	const bool use_unbiased_2d_splatting,
+ 	const bool reduce_point_count,
+ 	const int supersampling_factor,
+-	const CameraEffectsParams& camFx)
++	const CameraEffectsParams& camFx,
++	const bool interleaved)
+ {
+-	const int blockSize = suggestBlockSize(splatGaussianPointsKernel);
++	// [gps-dof 0008] host-side dispatch: pinhole / moment = the patch-0006 kernel; interleaved =
++	// one kernel per (R, MOTION). Block sizes are queried per kernel (they differ in registers).
++	auto kernel = splatGaussianPointsKernel;
++	if (interleaved) {
++		const bool motion = camFx.camera_motion_enabled || camFx.object_motion_enabled;
++		switch (camFx.R) {
++		case 4: kernel = motion ? splatGaussianPointsKernelInterleaved<4, true> : splatGaussianPointsKernelInterleaved<4, false>; break;
++		case 2: kernel = motion ? splatGaussianPointsKernelInterleaved<2, true> : splatGaussianPointsKernelInterleaved<2, false>; break;
++		default: kernel = motion ? splatGaussianPointsKernelInterleaved<1, true> : splatGaussianPointsKernelInterleaved<1, false>; break;
++		}
++	}
++	const int blockSize = suggestBlockSize(kernel);
+ 	dim3 grid = makeGrid1D(numPoints, blockSize);
+ 
+ 	uint32_t* d_gaussianIndices = pointsWorkload->getIndices().device_data();
+ 
+-	KERNEL_LAUNCH(splatGaussianPointsKernel, grid, blockSize,
++	KERNEL_LAUNCH(kernel, grid, blockSize,
+ 		scene,
+ 		d_gaussianIndices,
+ 		d_imageBuffer,
+@@ -870,9 +1020,18 @@ void GaussianPointSplatting::render(glm::vec3* d_image,
+ 
+ 	// [gps-dof] camera effects for this frame (focal lengths are in render-buffer pixels)
+ 	CameraEffectsParams camFx = GpsDof::make_params(settings.camera_effects, focal, settings.supersampling_factor);
+-	// [gps-dof 0007] this frame's R^2 stratified lens / shutter samples (seeded by the frame counter)
+-	GpsDof::make_samples(settings.camera_effects, static_cast<uint32_t>(settings.frame), camFx);
+-	const bool interleaved_dof = camFx.interleaved && camFx.dof_enabled;
++	// [gps-dof 0007/0008] this frame's R^2 stratified lens / shutter samples: seeded by the frame counter,
++	// frame-indexed low-discrepancy CP shift / shutter phase (frame_sampler "ld", default) or 0007's
++	// independent per-frame draws ("random"); see GpsDof::make_samples_raw.
++	InterleaveSamples interleaveSamples;
++	GpsDof::make_samples(settings.camera_effects, static_cast<uint32_t>(settings.frame),
++		GpsDof::resolve_frame_index(settings.camera_effects, settings.frame), camFx, interleaveSamples);
++	// [gps-dof 0008] interleaved kernels only when an effect is on; otherwise (and for moment matching)
++	// the patch-0006 kernels run and the constant table is not touched
++	const bool interleaved = camFx.interleaved && GpsDof::any_enabled(camFx);
++	if (interleaved) // one upload per frame; stream-ordered after the previous frame's kernels
++		ERRCHECK(cudaMemcpyToSymbolAsync(c_interleaveSamples, &interleaveSamples, sizeof(InterleaveSamples), 0, cudaMemcpyHostToDevice, 0));
++	const bool interleaved_dof = interleaved && camFx.dof_enabled;
+ 
+ 	// [gps-dof] optional per-stage GPU timings (summed over both culling passes)
+ 	const bool profile = settings.profile_stages;
+@@ -940,7 +1099,7 @@ void GaussianPointSplatting::render(glm::vec3* d_image,
+ 			settings.reduce_point_count,
+ 			settings.supersampling_factor,
+ 			settings.immediate_splat_threshold,
+-			camFx);
++			camFx, interleaved);
+ 
+ 		if (profile) ERRCHECK(cudaEventRecord(stageEvents[ev + 1]));
+ 		pointsWorkload->build();
+@@ -977,7 +1136,7 @@ void GaussianPointSplatting::render(glm::vec3* d_image,
+ 				settings.use_unbiased_2d_splatting,
+ 				settings.reduce_point_count,
+ 				settings.supersampling_factor,
+-				camFx);
++				camFx, interleaved);
+ 		}
+ 		if (profile) ERRCHECK(cudaEventRecord(stageEvents[ev + 3]));
+ 	};
+diff --git a/src/dof/camera_effects.cuh b/src/dof/camera_effects.cuh
+index 97b9d3c..3e90a70 100644
+--- a/src/dof/camera_effects.cuh
++++ b/src/dof/camera_effects.cuh
+@@ -24,6 +24,18 @@
+ //     mu_s = p_open + t_s (p_close - p_open) + f_px * a_s * (1/z_f - 1/z_s).
+ // Sigma, alpha, the point count and the 1/255 cutoff stay pinhole values.
+ // Python twin of the interleaved part: prototype/interleave.py.
++//
++// Patch 0008 (docs/gps_notes.md, "Patch 0008"):
++//  * default R = 2 (4 lens/shutter samples per frame; E1/E2 showed R = 2 >= R = 4);
++//  * the per-frame class table (f_px-scaled lens offsets, shutter times) lives in
++//    __constant__ memory (InterleaveSamples, one cudaMemcpyToSymbolAsync per frame),
++//    not in CameraEffectsParams; the pinhole / moment kernels are the v1 code and
++//    never see it, the interleaved ones are separate kernels <R, MOTION> picked on
++//    the host;
++//  * frame-indexed low-discrepancy sampling across frames (frame_sampler = "ld",
++//    default): the Cranley-Patterson shift is the R2 point of the frame index f and
++//    the shutter strata share a golden-ratio phase in f (see make_samples_raw);
++//    frame_sampler = "random" reproduces patch 0007 bit for bit.
+ // ---------------------------------------------------------------------------
+ 
+ #if defined(__CUDACC__)
+@@ -38,6 +50,9 @@
+ 
+ #define GPSDOF_ALPHA_CUTOFF (1.0f / 255.0f)
+ #define GPSDOF_MAX_CLASSES 16   // R^2 for the largest supported R = 4
++#define GPSDOF_SAMPLER_LD 0      // [0008] frame-indexed low-discrepancy CP shift / shutter phase (default)
++#define GPSDOF_SAMPLER_RANDOM 1  // [0008] independent per-frame CP shift / shutter jitter (= patch 0007)
++#define GPSDOF_SAMPLER_LD_FIXED_JITTER 2  // [0008, experimental] "ld" with the within-cell lens jitter fixed per run
+ 
+ // User-facing settings (stored in RenderSettings, edited by the GUI / CLI /
+ // headless job files). Lengths in world units, pixel sizes in *output* pixels.
+@@ -66,7 +81,15 @@ struct CameraEffectsSettings {
+ 
+ 	// [patch 0007] interleaved lens/shutter sampling (docs/math.md Sec. 11)
+ 	bool interleaved = true;          // false = v1 per-Gaussian moment matching (baseline)
+-	int interleave_R = 4;             // R in {1, 2, 4}: R^2 lens/shutter samples per frame
++	int interleave_R = 2;             // R in {1, 2, 4}: R^2 lens/shutter samples per frame (0008: default 2)
++
++	// [patch 0008] frame-to-frame sampling of the R^2 samples (docs/math.md Sec. 11.7)
++	int frame_sampler = GPSDOF_SAMPLER_LD;  // GPSDOF_SAMPLER_LD ("ld") | GPSDOF_SAMPLER_RANDOM ("random" = patch 0007)
++	                                        // | GPSDOF_SAMPLER_LD_FIXED_JITTER ("ld_fixed_jitter", experimental)
++	uint32_t run_seed = 0;            // per-run offsets (ox, oy, u_run) = run_offsets(run_seed);
++	                                  // viewer: set once at startup (main.cu), headless: the job "seed"
++	bool run_seed_fixed = false;      // viewer: true if --sampler-seed was given (else main.cu draws run_seed)
++	int frame_index = -1;             // f of the low-discrepancy sequence; < 0: use RenderSettings::frame (viewer)
+ 
+ 	// ---- resolved every frame by the viewer / headless runner ----
+ 	bool vp_open_valid = false;
+@@ -97,13 +120,21 @@ struct CameraEffectsParams {
+ 	glm::vec2 focal;                  // render-buffer focal lengths in pixels
+ 
+ 	// [patch 0007] interleaved sampling; filled by make_samples() every frame
++	// [patch 0008] the per-class samples moved to __constant__ memory (InterleaveSamples)
+ 	int interleaved;                  // 1: interleaved classes, 0: v1 moment matching
+ 	int R;                            // 1, 2 or 4; R*R classes
+-	glm::vec2 lens[GPSDOF_MAX_CLASSES];   // lens offset a_s, world units, OpenCV camera axes (x right, y down)
+-	float shutter[GPSDOF_MAX_CLASSES];    // shutter time t_s in [0, 1) (0 = open, 1 = close)
+ 	glm::vec2 lens_absmax;            // (max_s |a_s.x|, max_s |a_s.y|), for the union bounding box
+ };
+ 
++// [patch 0008] Per-frame class table, POD so that it can live in __constant__ memory
++// (gaussian_point_splatting.cu: c_interleaveSamples, uploaded once per frame). Indexed by
++// the pixel class s; entries s >= R*R are zero (lens) / one (shutter).
++struct InterleaveSamples {
++	float lens_px_x[GPSDOF_MAX_CLASSES];  // f_px.x * a_s.x            (render-buffer px per unit of 1/z_f - 1/z)
++	float lens_px_y[GPSDOF_MAX_CLASSES];  // f_px.y * (-a_s.y)         (GPS buffer row 0 = bottom: y flips)
++	float shutter[GPSDOF_MAX_CLASSES];    // t_s in [0, 1) (0 = open, 1 = close)
++};
++
+ namespace GpsDof {
+ 
+ 	inline CameraEffectsParams make_params(const CameraEffectsSettings& s, const glm::vec2& focal_up, const int supersampling_factor) {
+@@ -125,7 +156,6 @@ namespace GpsDof {
+ 		// interleaved sampling stays off until make_samples() fills this frame's samples
+ 		p.interleaved = 0;
+ 		p.R = 1;
+-		for (int k = 0; k < GPSDOF_MAX_CLASSES; ++k) { p.lens[k] = glm::vec2(0.0f); p.shutter[k] = 1.0f; }
+ 		p.lens_absmax = glm::vec2(0.0f);
+ 		return p;
+ 	}
+@@ -147,17 +177,33 @@ namespace GpsDof {
+ 	//                      z = (z ^ (z >> 27)) * 0x94D049BB133111EB       (mod 2^64)
+ 	//                      return z ^ (z >> 31)
+ 	//             uniform(): double((next() >> 11)) * 2^-53                (in [0, 1))
+-	//   Draw order (always the full sequence, even with DoF or motion off):
+-	//     1. Cranley-Patterson shift (one per frame):  sx = uniform(); sy = uniform()
++	//   Inputs (patch 0008): frame_seed, frame index f (uint32), run offsets (ox, oy, u) in [0, 1)
++	//   (doubles, see run_offsets()), sampler = "ld" (default), "random" (= patch 0007) or
++	//   "ld_fixed_jitter" (experimental, see below).
++	//   Draw order (always the full sequence, even with DoF or motion off, and for both
++	//   samplers, so that the jitter and the permutation are the same stream in both):
++	//     1. Cranley-Patterson shift (one per frame):  rx = uniform(); ry = uniform()
++	//          random: (sx, sy) = (rx, ry)
++	//          ld:     sx = frac(f * 0.7548776662466927 + ox); sy = frac(f * 0.5698402909980532 + oy)
++	//                  (R2 sequence; rx, ry are drawn and discarded)
+ 	//     2. lens, for s = 0 .. n-1, cell (i, j) = (s % R, s / R):
+ 	//          jx = uniform(); jy = uniform()
++	//          ld_fixed_jitter only: (jx, jy) are replaced by the next two uniform() of a second
++	//          splitmix64 with state uint64(ox * 2^53) (exact: ox is a multiple of 2^-53), i.e. the
++	//          jitter pattern is fixed for the run and only the R2 shift moves it between frames
+ 	//          ux = frac((i + jx) / R + sx);  uy = frac((j + jy) / R + sy);   frac(v) = v - floor(v)
+ 	//          (dx, dy) = concentric(ux, uy)
+ 	//          lens[s] = (float(A * dx), float(A * dy))      A = aperture radius (0 if DoF is off)
+-	//     3. shutter strata, for k = 0 .. n-1:   tt[k] = (k + uniform()) / n
++	//     3. shutter strata, for k = 0 .. n-1:   v_k = uniform()
++	//          random: tt[k] = (k + v_k) / n
++	//          ld:     tt[k] = (k + o_f) / n,  o_f = frac(f * 0.6180339887498949 + u)   (v_k discarded)
+ 	//     4. independent permutation (Fisher-Yates):
+ 	//          for k = n-1 down to 1:   j = next() % (k + 1);  swap(tt[k], tt[j])
+ 	//        shutter[s] = float(tt[s])
++	//   "ld_fixed_jitter" is "ld" in every other respect.
++	//   In "ld", every product f * c is rounded to double before the add (no FMA), exactly
++	//   like Python's float arithmetic; f is converted to double exactly.
++	//   run_offsets(seed): (ox, oy, u) = the first three uniform() of splitmix64(uint32(seed)).
+ 	//   concentric(ux, uy) (Shirley-Chiu):  ox = 2 ux - 1;  oy = 2 uy - 1
+ 	//          if ox == 0 and oy == 0: return (0, 0)
+ 	//          if |ox| > |oy|:  r = ox;  phi = (pi / 4) * (oy / ox)
+@@ -166,12 +212,19 @@ namespace GpsDof {
+ 	//
+ 	// Axes: lens offsets are in the reference's camera axes (OpenCV: x right, y down;
+ 	// reference/cameras.py::lens_camera moves the camera centre by +a). GPS's render
+-	// buffer has row 0 at the bottom, so the kernel uses (a.x, -a.y) (gps_pixel_lens).
++	// buffer has row 0 at the bottom, so the kernel uses (a.x, -a.y) (InterleaveSamples::lens_px_y).
+ 	//
+ 	// Per class and frame, a_s is uniform on the disc of radius A (the CP shift makes
+ 	// each jittered cell sample uniform on [0,1)^2) and t_s is uniform on [0, 1): every
+ 	// class is an unbiased shared-sample estimator. Within a frame the n lens samples
+ 	// are stratified, the n shutter times are stratified, and step 4 decorrelates t from a.
++	// "ld" keeps all of this per frame (the random run offset makes the shift of every
++	// frame uniform on [0,1)^2, and o_f uniform on [0,1)), and in addition makes the shifts
++	// and phases of consecutive frames a low-discrepancy sequence (docs/math.md Sec. 11.7).
++	// Note (docs/math.md Sec. 11.7): with a fresh within-cell jitter per frame the lens
++	// samples of consecutive frames stay independent whatever the shift, so "ld" improves
++	// the shutter dimension only; "ld_fixed_jitter" also makes the lens samples of a class a
++	// shifted R2 sequence over frames (per-frame uniformity: the run offset is uniform).
+ 	struct SplitMix64 {
+ 		uint64_t state;
+ 		explicit SplitMix64(const uint64_t seed) : state(seed) {}
+@@ -198,26 +251,68 @@ namespace GpsDof {
+ 
+ 	inline int clamp_interleave_R(const int R) { return R >= 4 ? 4 : (R >= 2 ? 2 : 1); }
+ 
+-	// Raw generator; same contract as the Python twin make_samples(R, aperture, frame_seed).
++	// frac(f * c + o) with the product rounded to double first (no FMA contraction), so that the
++	// result is bit-identical to Python's  (f * c + o) - floor(f * c + o).
++	inline double frac_lattice(const uint32_t f, const double c, const double o) {
++		volatile double prod = static_cast<double>(f) * c; // volatile: keeps the compiler from fusing * and +
++		const double v = prod + o;
++		return v - std::floor(v);
++	}
++
++	// [patch 0008] job / CLI names of the frame samplers ("ld", "random", "ld_fixed_jitter")
++	inline const char* frame_sampler_name(const int sampler) {
++		return sampler == GPSDOF_SAMPLER_RANDOM ? "random" : (sampler == GPSDOF_SAMPLER_LD_FIXED_JITTER ? "ld_fixed_jitter" : "ld");
++	}
++	// returns -1 for an unknown name
++	inline int frame_sampler_from_name(const char* name) {
++		const auto eq = [](const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return *a == *b; };
++		if (eq(name, "ld")) return GPSDOF_SAMPLER_LD;
++		if (eq(name, "random")) return GPSDOF_SAMPLER_RANDOM;
++		if (eq(name, "ld_fixed_jitter")) return GPSDOF_SAMPLER_LD_FIXED_JITTER;
++		return -1;
++	}
++
++	// [patch 0008] per-run offsets (ox, oy, u_run) of the low-discrepancy sampler
++	inline void run_offsets(const uint32_t run_seed, double out[3]) {
++		SplitMix64 rng(static_cast<uint64_t>(run_seed));
++		out[0] = rng.uniform();
++		out[1] = rng.uniform();
++		out[2] = rng.uniform();
++	}
++
++	// Raw generator; same contract as the Python twin
++	// make_samples(R, aperture, frame_seed, frame_index, run_offsets, sampler).
++	// lens[] is in world units along the OpenCV camera axes (x right, y down).
+ 	inline void make_samples_raw(int R, const float aperture, const uint32_t frame_seed,
++		const uint32_t frame_index, const double run_off[3], const int sampler,
+ 		glm::vec2* lens, float* shutter) {
+ 		R = clamp_interleave_R(R);
+ 		const int n = R * R;
++		const bool ld = sampler != GPSDOF_SAMPLER_RANDOM;
++		const bool fixed_jitter = sampler == GPSDOF_SAMPLER_LD_FIXED_JITTER;
+ 		SplitMix64 rng(static_cast<uint64_t>(frame_seed));
+-		const double sx = rng.uniform();
+-		const double sy = rng.uniform();
++		SplitMix64 jitter_rng(fixed_jitter ? static_cast<uint64_t>(run_off[0] * 9007199254740992.0) : 0u);
++		const double rx = rng.uniform();
++		const double ry = rng.uniform();
++		const double sx = ld ? frac_lattice(frame_index, 0.7548776662466927, run_off[0]) : rx;
++		const double sy = ld ? frac_lattice(frame_index, 0.5698402909980532, run_off[1]) : ry;
+ 		for (int s = 0; s < n; ++s) {
+ 			const int i = s % R, j = s / R;
+-			const double jx = rng.uniform();
+-			const double jy = rng.uniform();
++			double jx = rng.uniform();
++			double jy = rng.uniform();
++			if (fixed_jitter) { jx = jitter_rng.uniform(); jy = jitter_rng.uniform(); }
+ 			double ux = (i + jx) / R + sx; ux -= std::floor(ux);
+ 			double uy = (j + jy) / R + sy; uy -= std::floor(uy);
+ 			double dx, dy;
+ 			concentric_disk(ux, uy, dx, dy);
+ 			lens[s] = glm::vec2(static_cast<float>(aperture * dx), static_cast<float>(aperture * dy));
+ 		}
++		const double o_f = ld ? frac_lattice(frame_index, 0.6180339887498949, run_off[2]) : 0.0;
+ 		double tt[GPSDOF_MAX_CLASSES];
+-		for (int k = 0; k < n; ++k) tt[k] = (k + rng.uniform()) / n;
++		for (int k = 0; k < n; ++k) {
++			const double v = rng.uniform();
++			tt[k] = (k + (ld ? o_f : v)) / n;
++		}
+ 		for (int k = n - 1; k >= 1; --k) {
+ 			const int j = static_cast<int>(rng.next() % static_cast<uint64_t>(k + 1));
+ 			const double tmp = tt[k]; tt[k] = tt[j]; tt[j] = tmp;
+@@ -225,19 +320,46 @@ namespace GpsDof {
+ 		for (int k = 0; k < n; ++k) shutter[k] = static_cast<float>(tt[k]);
+ 	}
+ 
+-	// Fills the interleaved part of p for one frame. Call after make_params().
+-	inline void make_samples(const CameraEffectsSettings& s, const uint32_t frame_seed, CameraEffectsParams& p) {
++	// Frame index of the low-discrepancy sequence: the headless runner sets
++	// CameraEffectsSettings::frame_index (averaged frame 0, 1, ...); the viewer leaves it
++	// at -1 and the frame counter is used.
++	inline uint32_t resolve_frame_index(const CameraEffectsSettings& s, const int render_frame) {
++		return static_cast<uint32_t>(s.frame_index >= 0 ? s.frame_index : render_frame);
++	}
++
++	// Fills the interleaved part of p and this frame's class table. Call after make_params().
++	// lens / shutter (optional) receive the raw samples (world units), e.g. for tests.
++	inline void make_samples(const CameraEffectsSettings& s, const uint32_t frame_seed, const uint32_t frame_index,
++		CameraEffectsParams& p, InterleaveSamples& table,
++		glm::vec2* lens_out = nullptr, float* shutter_out = nullptr) {
+ 		p.interleaved = s.interleaved ? 1 : 0;
+ 		p.R = clamp_interleave_R(s.interleave_R);
+ 		const int n = p.R * p.R;
+ 		const float A = p.dof_enabled ? s.aperture_radius : 0.0f;
+-		make_samples_raw(p.R, A, frame_seed, p.lens, p.shutter);
++		double off[3];
++		run_offsets(s.run_seed, off);
++		glm::vec2 lens[GPSDOF_MAX_CLASSES];
++		float shutter[GPSDOF_MAX_CLASSES];
++		make_samples_raw(p.R, A, frame_seed, frame_index, off, s.frame_sampler, lens, shutter);
+ 		p.lens_absmax = glm::vec2(0.0f);
+-		for (int k = 0; k < n; ++k) {
+-			p.lens_absmax.x = std::fmax(p.lens_absmax.x, std::fabs(p.lens[k].x));
+-			p.lens_absmax.y = std::fmax(p.lens_absmax.y, std::fabs(p.lens[k].y));
++		for (int k = 0; k < GPSDOF_MAX_CLASSES; ++k) {
++			if (k < n) {
++				p.lens_absmax.x = std::fmax(p.lens_absmax.x, std::fabs(lens[k].x));
++				p.lens_absmax.y = std::fmax(p.lens_absmax.y, std::fabs(lens[k].y));
++				table.lens_px_x[k] = p.focal.x * lens[k].x;
++				table.lens_px_y[k] = p.focal.y * -lens[k].y;
++				table.shutter[k] = shutter[k];
++			}
++			else {
++				lens[k] = glm::vec2(0.0f);
++				shutter[k] = 1.0f;
++				table.lens_px_x[k] = 0.0f;
++				table.lens_px_y[k] = 0.0f;
++				table.shutter[k] = 1.0f;
++			}
++			if (lens_out) lens_out[k] = lens[k];
++			if (shutter_out) shutter_out[k] = shutter[k];
+ 		}
+-		for (int k = n; k < GPSDOF_MAX_CLASSES; ++k) { p.lens[k] = glm::vec2(0.0f); p.shutter[k] = 1.0f; }
+ 	}
+ 
+ 	GPSDOF_HD bool any_enabled(const CameraEffectsParams& p) {
+@@ -325,9 +447,64 @@ namespace GpsDof {
+ 		return p.coc_max / (fm * p.aperture_radius);
+ 	}
+ 
+-	// Lens offset of class s in GPS render-buffer axes (row 0 = bottom, so y flips).
+-	GPSDOF_HD glm::vec2 gps_pixel_lens(const CameraEffectsParams& p, const int s) {
+-		return glm::vec2(p.lens[s].x, -p.lens[s].y);
++	// ---------------- [patch 0008] per-class point, shared by the kernels and the host test ----------------
++
++	// floor(v) as int: one F2I.FLOOR on the device
++	GPSDOF_HD int floor_to_int(const float v) {
++#if defined(__CUDA_ARCH__)
++		return __float2int_rd(v);
++#else
++		return static_cast<int>(std::floor(v));
++#endif
++	}
++
++	// g(z) = clamp(1/z_f - 1/z, -g_max, g_max)
++	GPSDOF_HD float defocus_g(const float inv_zf, const float z, const float g_max) {
++		return fminf(fmaxf(inv_zf - 1.0f / z, -g_max), g_max);
++	}
++
++	// Depth of class s with shutter time t: z_open + t (z_close - z_open).
++	GPSDOF_HD float class_depth(const float t, const float z_open, const float dz) {
++		return fmaf(t, dz, z_open);
++	}
++
++	// Point b moved by the offset of class s (lens_px = InterleaveSamples::lens_px_{x,y}[s], t = shutter[s]):
++	//   no motion:  b + lens_px * g                                    (g = defocus_g(z) of the Gaussian)
++	//   motion:     b + t (p_close - p_open) + lens_px * g(z_open + t dz)
++	// With b = the class's base mean (p_close, or p_open under motion) this is mu_s; with
++	// b = base + L xy it is the unrounded candidate position q_s = q0 + off_s. Every step is
++	// an explicit fmaf, so (i) the compiler cannot hoist per-class products out of the sample
++	// loop (an fmaf cannot be split without changing its rounding) and (ii) the class test
++	// and the recomputation for the accepted class agree bit for bit.
++	template<bool MOTION, bool DOF>
++	GPSDOF_HD glm::vec2 class_point(const float lx, const float ly, const float t, const glm::vec2& b,
++		const float g, const glm::vec2& motion, const float z_open, const float dz, const float inv_zf, const float g_max) {
++		float gs = g;
++		if constexpr (MOTION && DOF) gs = defocus_g(inv_zf, class_depth(t, z_open, dz), g_max);
++		glm::vec2 r = b;
++		if constexpr (MOTION) r = glm::vec2(fmaf(t, motion.x, r.x), fmaf(t, motion.y, r.y));
++		if constexpr (DOF) r = glm::vec2(fmaf(lx, gs, r.x), fmaf(ly, gs, r.y));
++		return r;
++	}
++
++	// An int whose low 22 bits are floor(v) mod 2^22, for |v| < 2^22: the class test only needs
++	// floor(v) mod R. On the device this is one full-rate FADD.RM (v + 1.5 * 2^23 rounded down
++	// leaves 1.5 * 2^23 + floor(v) in the mantissa; 2^22 is a multiple of 4) instead of a
++	// quarter-rate F2I. Outside the range the class test may misfire, but those candidates are
++	// far outside the screen and fail the tile-bounds test of the accepted class.
++	GPSDOF_HD int floor_low_bits(const float v) {
++#if defined(__CUDA_ARCH__)
++		return __float_as_int(__fadd_rd(v, 12582912.0f));
++#else
++		return static_cast<int>(std::floor(v));
++#endif
++	}
++
++	// Class of (x, y) for R a power of two (& is mod R also for negative x, y).
++	template<int R>
++	GPSDOF_HD int class_of_pow2(const int x, const int y) {
++		static_assert(R == 1 || R == 2 || R == 4, "R must be 1, 2 or 4");
++		return (x & (R - 1)) | ((y & (R - 1)) << (R == 4 ? 2 : (R == 2 ? 1 : 0)));
+ 	}
+ 
+ 	// Tile-aligned bounds of the box [lo, hi] (render-buffer pixels): rounded out to 16-px
+diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
+index 449629c..0b66340 100644
+--- a/src/dof/headless_main.cu
++++ b/src/dof/headless_main.cu
+@@ -17,9 +17,16 @@
+ //
+ // Job file format: see docs/headless_jobs.md in the gps-dof repository.
+ // Patch 0007 adds per job: "method": "interleaved" (default) | "moment" (v1 baseline),
+-// "interleave": 1 | 2 | 4 (default 4 or --interleave); "occlusion_culling" now defaults
+-// to false when the job has DoF or motion blur. The report gains "method", "interleave",
+-// "frame_method", "frame_interleave" and "frame_seeds" (seed of make_samples per frame).
++// "interleave": 1 | 2 | 4 (default 2 since patch 0008, or --interleave); "occlusion_culling"
++// now defaults to false when the job has DoF or motion blur. The report gains "method",
++// "interleave", "frame_method", "frame_interleave" and "frame_seeds" (seed of make_samples
++// per frame).
++// Patch 0008 adds "frame_sampler": "ld" (default, or --frame-sampler) | "random" (= patch 0007)
++// | "ld_fixed_jitter" (experimental: "ld" with the within-cell lens jitter fixed per run).
++// "ld" indexes the low-discrepancy sequence by the averaged frame, f = 0, 1, ..., frames-1
++// (warm-up frames use f = 0), with the per-run offsets (ox, oy, u_run) = the first three
++// uniform() of splitmix64(uint32(job "seed")). The report echoes "frame_sampler",
++// "frame_index" (per averaged frame, next to "frame_seeds"), "run_seed" and "run_offsets".
+ // ---------------------------------------------------------------------------
+ #include "config.h"
+ 
+@@ -215,6 +222,15 @@ namespace {
+ 		fx.interleave_R = job.value("interleave", base_fx.interleave_R);
+ 		if (fx.interleave_R != 1 && fx.interleave_R != 2 && fx.interleave_R != 4)
+ 			throw std::runtime_error("interleave must be 1, 2 or 4");
++
++		// [gps-dof 0008] "frame_sampler": "ld" (default) | "random" (patch 0007's per-frame draws) | "ld_fixed_jitter"
++		const std::string sampler = job.value("frame_sampler", std::string(GpsDof::frame_sampler_name(base_fx.frame_sampler)));
++		fx.frame_sampler = GpsDof::frame_sampler_from_name(sampler.c_str());
++		if (fx.frame_sampler < 0)
++			throw std::runtime_error("frame_sampler must be \"ld\", \"random\" or \"ld_fixed_jitter\", got \"" + sampler + "\"");
++		// per-run offsets of the low-discrepancy sequence from the job seed; f is set per frame in main()
++		fx.run_seed = static_cast<uint32_t>(job.value("seed", 0));
++		fx.frame_index = 0;
+ 		settings.camera_effects = fx;
+ 	}
+ 
+@@ -234,6 +250,7 @@ namespace {
+ 		j["scale_alpha_cutoff"] = fx.scale_alpha_cutoff;
+ 		j["method"] = fx.interleaved ? "interleaved" : "moment";
+ 		j["interleave"] = GpsDof::clamp_interleave_R(fx.interleave_R);
++		j["frame_sampler"] = GpsDof::frame_sampler_name(fx.frame_sampler);
+ 		return j;
+ 	}
+ 
+@@ -358,9 +375,15 @@ int main(int argc, char** argv) {
+ 		ERRCHECK(cudaMemset(d_accum, 0, N * sizeof(glm::vec3)));
+ 		std::vector<double> wall_ms, gpu_ms, pre_ms, dist_ms, splat_ms, res_ms, points;
+ 		std::vector<uint32_t> frame_seeds; // make_samples() seed of every averaged frame (Python twin can replay it)
++		std::vector<int> frame_indices;    // [0008] f of the low-discrepancy sequence of every averaged frame
+ 		for (int f = 0; f < warmup + frames; ++f) {
+ 			settings.frame++;
+-			if (f >= warmup) frame_seeds.push_back(static_cast<uint32_t>(settings.frame));
++			// [gps-dof 0008] averaged frame k = f - warmup uses f_ld = k; warm-up frames use 0
++			settings.camera_effects.frame_index = f < warmup ? 0 : f - warmup;
++			if (f >= warmup) {
++				frame_seeds.push_back(static_cast<uint32_t>(settings.frame));
++				frame_indices.push_back(settings.camera_effects.frame_index);
++			}
+ 			if (!frame_cams.empty()) {
+ 				const json& fc = frame_cams[(f < warmup ? 0 : f - warmup) % frame_cams.size()];
+ 				set_pose(settings.camera, fc);
+@@ -437,6 +460,15 @@ int main(int argc, char** argv) {
+ 		rep["frame_method"] = std::vector<std::string>(frame_seeds.size(), rep["method"].get<std::string>());
+ 		rep["frame_interleave"] = std::vector<int>(frame_seeds.size(), rep["interleave"].get<int>());
+ 		rep["frame_seeds"] = frame_seeds;
++		// [gps-dof 0008] sampler inputs of make_samples besides the seed (replayable by prototype/interleave.py)
++		rep["frame_sampler"] = GpsDof::frame_sampler_name(fxs.frame_sampler);
++		rep["frame_index"] = frame_indices;
++		rep["run_seed"] = fxs.run_seed;
++		{
++			double off[3];
++			GpsDof::run_offsets(fxs.run_seed, off);
++			rep["run_offsets"] = { off[0], off[1], off[2] }; // (ox, oy, u_run), doubles (round-trip exact in JSON)
++		}
+ 		rep["wall_ms"] = wall_ms;
+ 		rep["gpu_ms"] = gpu_ms;
+ 		rep["wall_ms_median"] = median_of(wall_ms);
+@@ -449,7 +481,7 @@ int main(int argc, char** argv) {
+ 		rep["model_path"] = settings.model_path;
+ 		std::ofstream(base + ".json") << rep.dump(2);
+ 		run_summary.push_back({ {"name", name}, {"gpu_ms_median", rep["gpu_ms_median"]}, {"points_mean", rep["points_mean"]},
+-								{"method", rep["method"]}, {"interleave", rep["interleave"]} });
++								{"method", rep["method"]}, {"interleave", rep["interleave"]}, {"frame_sampler", rep["frame_sampler"]} });
+ 		std::cout << "[gps-dof] " << name << ": " << rep["gpu_ms_median"].get<double>() << " ms (GPU, median), "
+ 			<< static_cast<long long>(mean_of(points)) << " points" << std::endl;
+ 	}
+diff --git a/src/main.cu b/src/main.cu
+index a1cb403..305c931 100644
+--- a/src/main.cu
++++ b/src/main.cu
+@@ -13,6 +13,7 @@
+ #include "core/menu.h"
+ #include "core/input_manager.h"
+ #include <iostream>
++#include <random>
+ #include "utils/io.h"
+ #include "timings/stochastic_timings.cuh"
+ 
+@@ -326,6 +327,13 @@ int main(int argc, char** argv) {
+ 	if (!settings.check_ready()) {
+ 		return -1;
+ 	}
++	// [gps-dof 0008] per-run offsets of the low-discrepancy frame sampler: drawn once at startup
++	// (or --sampler-seed); the frame index of the sequence is settings.frame
++	if (!settings.camera_effects.run_seed_fixed)
++		settings.camera_effects.run_seed = static_cast<uint32_t>(std::random_device{}());
++	settings.camera_effects.frame_index = -1;
++	std::cout << "[gps-dof] frame sampler " << GpsDof::frame_sampler_name(settings.camera_effects.frame_sampler)
++		<< ", sampler seed " << settings.camera_effects.run_seed << std::endl;
+ 
+ 	if (!settings.sorted_model_output_path.empty())
+ 	{
+diff --git a/src/parse_args.cuh b/src/parse_args.cuh
+index 873941e..300953d 100644
+--- a/src/parse_args.cuh
++++ b/src/parse_args.cuh
+@@ -149,6 +149,7 @@ RenderSettings parseCommandLine(int argc, char** argv) {
+         }
+         else if (arg == "--interleave") {
+             // --interleave <R in {1,2,4}>: interleaved lens/shutter sampling with R^2 samples per frame
++            // (default: interleaved with R = 2 since patch 0008)
+             const int R = std::stoi(argv[++i]);
+             if (R != 1 && R != 2 && R != 4) {
+                 std::cout << "--interleave expects 1, 2 or 4 (got " << R << "), using " << GpsDof::clamp_interleave_R(R) << "\n";
+@@ -160,6 +161,21 @@ RenderSettings parseCommandLine(int argc, char** argv) {
+             // v1 per-Gaussian moment-matched blur (baseline)
+             settings.camera_effects.interleaved = false;
+         }
++        else if (arg == "--frame-sampler") {
++            // [gps-dof 0008] --frame-sampler ld|random|ld_fixed_jitter: frame-indexed low-discrepancy CP shift
++            // and shutter phase (default "ld"), patch 0007's independent per-frame draws ("random"), or
++            // "ld" with the within-cell lens jitter fixed per run ("ld_fixed_jitter", experimental)
++            const std::string v = argv[++i];
++            const int smp = GpsDof::frame_sampler_from_name(v.c_str());
++            if (smp < 0) std::cout << "--frame-sampler expects ld, random or ld_fixed_jitter (got " << v << "), using ld\n";
++            settings.camera_effects.frame_sampler = smp < 0 ? GPSDOF_SAMPLER_LD : smp;
++        }
++        else if (arg == "--sampler-seed") {
++            // [gps-dof 0008] --sampler-seed <uint32>: viewer seed of the per-run offsets of the "ld" sampler
++            // (default: drawn at startup; the headless runner uses the job "seed" instead)
++            settings.camera_effects.run_seed = static_cast<uint32_t>(std::stoul(argv[++i]));
++            settings.camera_effects.run_seed_fixed = true;
++        }
+         else if (arg == "--profile-stages") {
+             settings.profile_stages = true;
+         }
+-- 
+2.43.0
+

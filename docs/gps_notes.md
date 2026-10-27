@@ -104,6 +104,9 @@ them; QN3 overestimates P(k ≥ 1) for λ ≲ 0.5).
 | **0007** `dof/camera_effects.cuh` | `interleaved`, `interleave_R`; `lens[16]`, `shutter[16]`, `lens_absmax` in the params; host `make_samples` (splitmix64); `class_of`, `shifted_mean`, `tile_bounds`, `interleaved_union_box` |
 | **0007** `gaussian_point_splatting.cu` | interleaved branch of `loadAndTransformGaussian` (pinhole footprint, p_open / depth_open, union bounds); `splatGaussianPointInterleaved<R, MOTION>`; per-frame `make_samples`; BVH culling also off under interleaved DoF |
 | **0007** `parse_args.cuh`, `core/menu.cpp`, `dof/headless_main.cu` | `--interleave R`, `--no-interleave`; method radio + R combo; job `method` / `interleave`, report fields, occlusion-culling default |
+| **0008** `gaussian_point_splatting.cu` | v1 device functions and kernels restored to the 0006 code; interleaved path in separate `loadAndTransformGaussianInterleaved`, `splatGaussianPointInterleaved<R, MOTION, DOF>`, `preprocessGaussiansKernel<true>`, `splatGaussianPointsKernelInterleaved<R, MOTION>`; host dispatch; `__constant__ InterleaveSamples c_interleaveSamples` (one `cudaMemcpyToSymbolAsync` per frame); class-test-first loop |
+| **0008** `dof/camera_effects.cuh` | `lens[16]` / `shutter[16]` out of `CameraEffectsParams` into `InterleaveSamples`; default R = 2; `frame_sampler`, `run_seed`, `frame_index`; `make_samples(settings, frame_seed, frame_index, params, table)`; `run_offsets`; `class_point`, `floor_low_bits`, `class_of_pow2` |
+| **0008** `parse_args.cuh`, `core/menu.cpp`, `main.cu`, `dof/headless_main.cu` | `--frame-sampler`, `--sampler-seed`; sampler combo; viewer start-up seed; job `frame_sampler`, report `frame_sampler` / `frame_index` / `run_seed` / `run_offsets` |
 
 Untouched: point sampling code path itself (`Random::*`), work distribution
 (`core/random/workload/*`), culling (`core/rendering/occlusion/*`; only the decision
@@ -197,3 +200,99 @@ Read in `build/gps` with patches 0001–0006 applied, before writing 0007.
 * The per-Gaussian near-plane / NDC-z test still uses the shutter-close camera. A lens
   offset moves the camera within its own x/y plane, so view depth — and this test — is the
   same for every class. The shutter-open depth is clamped to the same 0.2 near limit.
+
+## Patch 0008 (kernel split, class test first, frame-indexed sampling)
+
+Motivation (daily 2026-10-26 Sec. 20): 0007 inlined six `splatGaussianPointInterleaved<R,
+MOTION>` instances into `splatGaussianPointsKernel`, registers 51 → 152, and the pinhole /
+moment path slowed by 65–70 %. Within that binary R = 2 cost 1.7× and R = 4 3.7× the pinhole
+although the number of accepted candidates per sample is 1.0007.
+
+### Diagnosis (from the 0007 source; no GPU here)
+
+* The 152 registers are not the sum of six disjoint inlined bodies (ptxas allocates the
+  maximum over program points), but loop-invariant code motion inside the R = 4 body: for
+  MOTION = false every class's mean `p_close + fg·lens[s]` and its tile bounds
+  `tile_bounds(m − ext, m + ext)` are invariant in the sample loop, and with the class loop
+  fully unrolled ptxas can hoist all 16 means (32 regs) and 16 bounds (64 regs) out of it.
+  The kernel's register count is that of its worst path, so occupancy dropped for every
+  mode, the pinhole included. `__noinline__` (139 regs) did not help because the callee
+  still has the same live set, plus ABI spills.
+* Per candidate 0007 did floor + F2I (quarter-rate conversions) and, for accepted ones, the
+  bounds; the bounds work itself is fine (≈ 1 per sample) — the problem was that the
+  hoisted values made it look free while costing occupancy.
+
+### What 0008 changes
+
+* **Separate kernels, host dispatch.** `loadAndTransformGaussian`, `splatGaussianPoint` and
+  `splatGaussianPointsKernel` are the patch-0006 code token for token (`diff` against 0006
+  touches no line of them); the preprocess kernel is `template<bool INTERLEAVED>` whose
+  `false` instance is the 0006 kernel (the transform call sits in an `if constexpr`). The
+  interleaved path has its own transform (`loadAndTransformGaussianInterleaved`, pinhole
+  footprint + p_open / depth_open + union bounds) and its own kernels
+  `splatGaussianPointsKernelInterleaved<R, MOTION>` for R ∈ {1, 2, 4}, MOTION ∈ {0, 1}
+  (MOTION = camera or object motion this frame). `launch_*` pick the instance on the host
+  (`interleaved = camFx.interleaved && any effect on`); without effects or with
+  `method: moment` the 0006 kernels run. The only differences the v1 kernels can see are
+  three unread fields at the end of the by-value `CameraEffectsParams` (16 bytes).
+* **Immediate splatting** (`ENABLE_IMMEDIATE_SPLATTING`, off in `config.h`): the
+  interleaved preprocess instance never splats immediately (the class loop would put the
+  interleaved live set into the preprocess kernel); those Gaussians get a point weight and
+  go through the interleaved splat kernel. The v1 instance keeps the 0006 behaviour.
+* **Per-frame table in `__constant__` memory.** `InterleaveSamples` (`lens_px_x/y[16]` =
+  f·(a_x, −a_y) in render-buffer pixels per unit of g = 1/z_f − 1/z, `shutter[16]`),
+  192 bytes, filled by `GpsDof::make_samples` and uploaded with one
+  `cudaMemcpyToSymbolAsync` on the default stream per frame (stream-ordered after the
+  previous frame's kernels; pageable source is staged at call time). Only when the
+  interleaved kernels run.
+* **Class test first.** Per xy: q₀ = base + L·xy once. Per class (unrolled): q_s =
+  `GpsDof::class_point(lens_px[s], t[s], q₀)` (explicit fmaf: 2, or 4 under motion), then
+  `class_of_pow2<R>(floor_low_bits(q_s))` — floor mod R via one full-rate `FADD.RM` per axis
+  (`__fadd_rd(v, 1.5·2²³)`, low mantissa bits = floor(v) mod 2²², exact for |v| < 2²²) — and
+  a bit in the accept mask. Then a `while (mask)` loop over the accepted classes (`__ffs`,
+  run-time class index): recompute q_s (bit-identical, same fmaf), x, y (F2I), μ_s =
+  class_point(base), tile bounds at μ_s, δ, `gaussian_value`, 1/255, depth (MOTION:
+  `class_depth(t_s)`), `atomicMin` — GPS's pinhole per-sample code. R = 1 keeps 0007's
+  hoisted single candidate (no class test).
+* MOTION kernels branch once per thread on `camFx.dof_enabled` into a DOF = true / false
+  body (motion-only frames skip g(z_s) and the lens fmaf). MOTION && DOF && R = 4 does not
+  unroll the class test (`#pragma unroll (1)`), because g(z_s) per class is loop invariant
+  and 16 of them would be hoistable; everywhere else the test is fully unrolled.
+
+### Register budget (expected; the server agent measures with `cuobjdump --dump-resource-usage`)
+
+| kernel | live across the sample loop | expected regs | local memory |
+|---|---|---|---|
+| `splatGaussianPointsKernel` (pinhole / moment) | 0006 code | **51** (= 0006 binary) | 0 |
+| `preprocessGaussiansKernel<false>` | 0006 code | = 0006 binary | 0 |
+| `preprocessGaussiansKernel<true>` | no blur_footprint, union box | ≤ `<false>` | 0 |
+| `…Interleaved<1, false>` / `<1, true>` | as pinhole + hoisted m0, bounds, depth word | ≈ 51–56 | 0 |
+| `…Interleaved<2, false>` | seed 2, opacity 1, conic 3, L 3, base 2, g 1, ext 2, depth word 2, colour 2, buffer ptr 2, p / bound / K 3 ≈ 23; + q₀ 2, mask 1 in the class test | ≈ 52–60 | 0 |
+| `…Interleaved<4, false>` | same as R = 2 (the unrolled test adds no live values: constant-bank operands, fmaf with q₀) | ≈ 52–60 | 0 |
+| `…Interleaved<2, true>` | + motion 2, dz 1, z_open 1, 1/z_f 1, g_max 1; ≤ 4 hoisted g(z_s) in the DOF body | ≈ 58–68 | 0 |
+| `…Interleaved<4, true>` | as `<2, true>`, class test rolled in the DOF body | ≈ 58–66 | 0 |
+
+The per-iteration peak is GPS's own (corrected Box–Muller, `gaussian_value`, Morton
+`posToMemory`, the 64-bit compare / atomic), the same as in the v1 loop; the transform
+before the loop (`computeCov2D`) is the v1 peak and is shared. Nothing is indexed
+dynamically in per-thread storage: the mask is one register, the table is `__constant__`
+(LDC with a register offset in the accept loop, constant-bank operands in the unrolled
+test), lambdas and glm vectors are scalarised after inlining — so no local memory, unlike
+0007's warning about dynamic indexing of the by-value parameter struct. On the A100 (64 K
+registers / SM) 56 regs → 36 resident warps, 64 → 32: if an instance exceeds 64, the first
+thing to try is `__launch_bounds__(256, 4)` on that instance only.
+
+Expected cost per sample over the pinhole (R² candidates, ≈ 1 accepted): ≈ R²·(2 fmaf + 2
+FADD.RM + ~3 int) + one tile-bounds computation (~20 instr); under motion + DoF + 2 fmaf, a
+`MUFU.RCP` and 2 clamps per class. No extra memory traffic. This is the "≤ 1.3× pinhole at
+R = 2" budget of plan v2 E4; R = 4 has ≈ 4× the class-test work.
+
+### Frame-indexed sampling (docs/math.md Sec. 11.7)
+
+`make_samples(settings, frame_seed, frame_index, params, table)`: frame_seed =
+`settings.frame` (unchanged); frame_index = `settings.camera_effects.frame_index` if ≥ 0
+(headless: averaged frame 0, 1, …; warm-up frames 0) else `settings.frame` (viewer); run
+offsets = `run_offsets(settings.camera_effects.run_seed)` (headless: job `seed`; viewer:
+`std::random_device` at start-up, printed, `--sampler-seed` fixes it). `frame_sampler`:
+`ld` (default), `random` (= 0007 bit for bit), `ld_fixed_jitter` (experimental; the lens
+jitter fixed per run — plain `ld` only improves the shutter dimension, see math.md 11.7).

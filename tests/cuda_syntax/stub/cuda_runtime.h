@@ -76,13 +76,16 @@ cudaError_t cudaMemGetInfo(size_t* f, size_t* t);
 template <class T> cudaError_t cudaOccupancyMaxPotentialBlockSize(int* g, int* b, T func, size_t smem = 0, int lim = 0);
 template <class T> cudaError_t cudaMalloc(T** p, size_t n) { return cudaMalloc((void**)p, n); }
 cudaError_t cudaProfilerStart(); cudaError_t cudaProfilerStop();
+template <class T> cudaError_t cudaMemcpyToSymbol(const T& sym, const void* s, size_t n, size_t off = 0, cudaMemcpyKind k = cudaMemcpyHostToDevice);
+template <class T> cudaError_t cudaMemcpyToSymbolAsync(const T& sym, const void* s, size_t n, size_t off = 0, cudaMemcpyKind k = cudaMemcpyHostToDevice, cudaStream_t st = 0);
 // kernel launch configuration used by clang for <<< >>>
 extern "C" int cudaConfigureCall(dim3 g, dim3 b, size_t smem = 0, cudaStream_t s = 0);
 extern "C" unsigned __cudaPushCallConfiguration(dim3 g, dim3 b, size_t smem = 0, void* s = 0);
 
 // device intrinsics (declarations only)
 __device__ float __expf(float); __device__ float __logf(float); __device__ float __fsqrt_rn(float);
-__device__ void __sincosf(float, float*, float*); __device__ int __float2int_rn(float);
+__device__ void __sincosf(float, float*, float*); __device__ int __float2int_rn(float); __device__ int __float2int_rd(float);
+__device__ int __ffs(int); __device__ float __fadd_rd(float, float);
 __device__ float __fdividef(float, float); __device__ float __powf(float, float);
 __device__ unsigned long long atomicMin(unsigned long long*, unsigned long long);
 __device__ unsigned long long atomicCAS(unsigned long long*, unsigned long long, unsigned long long);
