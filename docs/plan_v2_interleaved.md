@@ -128,6 +128,24 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 都是逐高斯 CoC 卷积后排序 
 | E5 | 后处理 DoF 基线（`postprocess_dof.py`）在 T4 相机上出图与指标 | 完成基线三件套 |
 | E6 | Demo 素材：headless 渲染相机路径（固定对焦拉光圈、固定光圈拉对焦、摇镜头运动模糊）各 10 秒，R=4 + 时域累积 | 帧序列 + ffmpeg 拼视频 |
 | E7 | 消费级显卡复核（若能拿到 RTX 40 系）：E0/E4 的帧时间与遮挡剔除开关 | 一张对比表 |
+| **E8** | **完整基线集**（报告 Results 的主表，画质 + 速度同表）：见下方 5.1 | 一张「方法 × {PSNR/SSIM/LPIPS @64 帧, 前景 crop 偏差, 帧时间 @ 6M / 25M / 55M / 98M 高斯}」的总表 |
+
+### 5.1 E8 基线集定义
+
+报告里的对比对象必须是公开方法，v1 矩匹配只作为消融。E8 的每一行都在同一组相机（T4 的 c000/c050/c100 + 规模实验的 8 个相机）、同一参考图、同一帧数（64）上评估：
+
+| 行 | 渲染器 | 效果实现 | 用途 | 需要补的 |
+|---|---|---|---|---|
+| 3DGS pinhole | gsplat | 无 | 画质下限；速度基准 | 规模实验的 gsplat 计时（x1/x4/x9/x16 + truck，预期 25M 以上显存或时间崩） |
+| GPS pinhole | GPS 0006 二进制 | 无 | 画质下限；速度基准 | 已有 |
+| 3DGS accumulation buffer | gsplat × N 次镜头/快门样本平均 | 参考图生成器 | 无偏但 N 倍开销 | N=16/64 的计时（每高斯数一行） |
+| 3DGS + DOF-GS-style CoC | gsplat，逐高斯放大协方差后排序混合（`eval/baselines/dofgs_gsplat.py`） | 最接近的已发表方法 | 画质 + 速度；大场景上的 tile 爆炸 | 平铺大场景上的计时与画质；运动模糊版本（协方差加 dd^T/12） |
+| GPS + post-process DoF | GPS 针孔 + 深度驱动的屏幕空间 gather 模糊（`eval/baselines/postprocess_dof.py`） | 游戏常规做法 | 画质（边界错误）+ 速度 | 全部未跑 |
+| GPS + v1 moment matching | GPS `method: moment` | 消融（同渲染器逐高斯模糊） | 已有 E1 |
+| **GPS + interleaved R=2（ours）** | GPS `method: interleaved` | — | E1 画质已有；速度等 0008 |
+
+速度列统一用 1920×1080、2×2 超采样（gsplat 用等效分辨率）、关遮挡剔除、同一张 GPU、同一相机路径的中位数帧时间；显存一并记录。画质列用 bicycle 的 3 个相机；速度列用平铺系列 + truck。
+
 
 仍然有效的既定决定：T4 视觉判据改为「与参考一致：前景离焦物半透明、无 NaN 无黑洞」；大场景用平铺 bicycle + truck，同时给 GPS 作者发邮件询问 Opole / 教堂数据（E 负责）；遮挡剔除默认关、报告说明 A100 结果；颜色空间按 3DGS 空间平均。
 
