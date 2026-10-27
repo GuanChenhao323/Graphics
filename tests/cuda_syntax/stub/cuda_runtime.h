@@ -95,5 +95,8 @@ __device__ unsigned atomicMax(unsigned*, unsigned); __device__ int atomicMax(int
 __device__ unsigned __ballot_sync(unsigned, int); __device__ int __popc(unsigned); __device__ int __clz(int);
 __device__ void __syncthreads(); __device__ void __syncwarp(unsigned m = 0xffffffff);
 __device__ unsigned __shfl_sync(unsigned, unsigned, int, int w = 32);
+__device__ int __shfl_sync(unsigned, int, int, int w = 32); __device__ float __shfl_sync(unsigned, float, int, int w = 32);
+__device__ unsigned __shfl_up_sync(unsigned, unsigned, unsigned, int w = 32); __device__ int __shfl_up_sync(unsigned, int, unsigned, int w = 32);
+__device__ float __shfl_up_sync(unsigned, float, unsigned, int w = 32);
 __device__ float __uint_as_float(unsigned); __device__ unsigned __float_as_uint(float);
 __device__ int __float_as_int(float); __device__ float __int_as_float(int);
