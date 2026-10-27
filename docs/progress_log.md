@@ -15,6 +15,18 @@
 
 ---
 
+## 2026-10-27 — patch 0008 合入 main（kernel 拆分 + 帧间低差异采样），等 GPU 计时
+
+合并树 CPU 验证：8 个 patch 干净应用（0001–0007 逐字节不变）；clang 29/29；parity `--require-twin` 通过（三种采样器、多帧号 1200/1200 逐位一致）；`test_interleave_proto.py` 17/17；`test_pipeline_cpu.py` 通过。**未经 nvcc 编译与 GPU 计时。**
+
+- **kernel**：针孔/moment 路径恢复为 patch 0006 代码（diff 为零）；`splatGaussianPointsKernelInterleaved<R,MOTION>` 独立实例，主机分派；类表放 `__constant__`；R² 循环改为「类判定先行（每类 2 次 fmaf + floor/mod），只对接受的候选做边界/权重/深度/原子写」。预期寄存器：针孔 51，R=2 约 52–60（需 `cuobjdump --dump-resource-usage` 确认；若超 64 试 `__launch_bounds__(256,4)`）。
+- **帧间采样**：默认 `frame_sampler: ld_fixed_jitter`（CP 平移按帧号取 R2 序列、快门黄金比相位、格内抖动每次运行固定）。关键发现：格内抖动每帧重抽会让镜头样本帧间 i.i.d.，R2 平移毫无收益；固定抖动后 64 帧镜头误差降到 random 的 0.15–0.43（R=2）。`ld`/`random` 保留；`random` 逐位等于 0007。数据与脚本：`docs/math.md` §11.7、`prototype/ld_study.py`。
+- **默认 R=2**。headless 报告新增 `frame_sampler`、`frame_index[]`、`run_seed`、`run_offsets`。
+- **评估**：`make_jobs` 写 `frame_sampler`；E0 配置固定 `random`（与 `shared_sample.py --sampler random` 对拍）；E1 新增 `r2_ld`，原 r1/r2/r4 固定为 `random` 以隔离采样器收益。
+- **SSH agent 下一步**：用 0008 二进制 (1) `cuobjdump` 核对各 kernel 寄存器与 local memory；(2) 重测 E1 帧时间：针孔与 0006 二进制差 ≤ 3%，R=2 ≤ 1.3× 针孔；(3) E1 的 `r2_ld` vs `r2` 画质差；(4) 通过后跑 E4（R=2）。E3 按原计划。
+
+---
+
 ## 2026-10-26（夜，方案侧）— E0/E1/E2 结论与 patch 0008 任务
 
 - E0 通过（采样方式一致、多种子平均后 −0.07/−0.01 dB）；E1 画质通过（R=2 64 帧 35.7–36.3 dB，与模糊无关），速度不通过：patch 0007 把交错模板内联进同一 kernel，寄存器 51→152，针孔本身回退 65–70%。
