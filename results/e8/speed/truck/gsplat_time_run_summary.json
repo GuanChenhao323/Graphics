@@ -1,0 +1,866 @@
+[
+ {
+  "name": "e8_baselines_truck_c000_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.175312042236328,
+  "peak_mem_mb": 1320.36328125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 9.100512027740479,
+  "peak_mem_mb": 1321.5185546875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 9.094304084777832,
+  "peak_mem_mb": 1321.5185546875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.175407886505127,
+  "peak_mem_mb": 1283.330078125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.097071647644043,
+  "peak_mem_mb": 1321.5185546875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 140.81542205810547,
+  "peak_mem_mb": 1323.36474609375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c000_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 562.3631286621094,
+  "peak_mem_mb": 1324.86181640625,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c000_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.053951263427734,
+  "peak_mem_mb": 1353.47509765625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.10534381866455,
+  "peak_mem_mb": 1321.5185546875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c000_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 140.15341186523438,
+  "peak_mem_mb": 1321.462890625,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c000_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 559.7830810546875,
+  "peak_mem_mb": 1319.20068359375,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c000_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.935215950012207,
+  "peak_mem_mb": 1484.05517578125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.836463928222656,
+  "peak_mem_mb": 1281.62109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 8.83400011062622,
+  "peak_mem_mb": 1281.62109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 8.84113597869873,
+  "peak_mem_mb": 1281.62109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.911360263824463,
+  "peak_mem_mb": 1245.7421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.838832378387451,
+  "peak_mem_mb": 1281.62109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 136.93960571289062,
+  "peak_mem_mb": 1286.7431640625,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c025_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 546.8820495605469,
+  "peak_mem_mb": 1288.2626953125,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c025_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 16.17614459991455,
+  "peak_mem_mb": 1343.51708984375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.820832252502441,
+  "peak_mem_mb": 1281.62109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c025_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 139.31342315673828,
+  "peak_mem_mb": 1281.6240234375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c025_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 560.3968505859375,
+  "peak_mem_mb": 1281.64306640625,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c025_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.652496337890625,
+  "peak_mem_mb": 1453.439453125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.077264308929443,
+  "peak_mem_mb": 1169.34228515625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 8.074719905853271,
+  "peak_mem_mb": 1169.34228515625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 8.077439785003662,
+  "peak_mem_mb": 1169.34228515625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.146048069000244,
+  "peak_mem_mb": 1133.13818359375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.078944206237793,
+  "peak_mem_mb": 1169.34228515625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 124.424560546875,
+  "peak_mem_mb": 1174.34375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c050_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 496.858154296875,
+  "peak_mem_mb": 1175.5712890625,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c050_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 16.233296394348145,
+  "peak_mem_mb": 1258.5283203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.089168071746826,
+  "peak_mem_mb": 1169.34228515625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c050_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 122.74028778076172,
+  "peak_mem_mb": 1169.0595703125,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c050_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 489.50421142578125,
+  "peak_mem_mb": 1168.857421875,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c050_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 16.014256477355957,
+  "peak_mem_mb": 1329.90966796875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.674592018127441,
+  "peak_mem_mb": 1281.80859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 9.672175884246826,
+  "peak_mem_mb": 1281.80859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 9.673151969909668,
+  "peak_mem_mb": 1281.80859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.745072364807129,
+  "peak_mem_mb": 1245.9296875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.678944110870361,
+  "peak_mem_mb": 1281.80859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 149.85123443603516,
+  "peak_mem_mb": 1285.7392578125,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c075_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 598.504150390625,
+  "peak_mem_mb": 1290.12255859375,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c075_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.243903160095215,
+  "peak_mem_mb": 1353.68017578125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.687119960784912,
+  "peak_mem_mb": 1281.80859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c075_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 149.317138671875,
+  "peak_mem_mb": 1281.80224609375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c075_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 595.8824462890625,
+  "peak_mem_mb": 1281.8056640625,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c075_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 18.20199966430664,
+  "peak_mem_mb": 1454.13916015625,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 7.873712062835693,
+  "peak_mem_mb": 1200.94482421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 7.847568035125732,
+  "peak_mem_mb": 1200.94482421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 7.86572790145874,
+  "peak_mem_mb": 1200.94482421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 7.913151979446411,
+  "peak_mem_mb": 1165.08544921875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 7.840864181518555,
+  "peak_mem_mb": 1200.94482421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 120.75251007080078,
+  "peak_mem_mb": 1205.60107421875,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c100_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 482.4099578857422,
+  "peak_mem_mb": 1205.5283203125,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c100_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 14.79916763305664,
+  "peak_mem_mb": 1302.48583984375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 7.837680101394653,
+  "peak_mem_mb": 1200.94482421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c100_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 121.1962890625,
+  "peak_mem_mb": 1205.65185546875,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c100_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 484.0469207763672,
+  "peak_mem_mb": 1205.724609375,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c100_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 15.976128101348877,
+  "peak_mem_mb": 1375.31787109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.739552021026611,
+  "peak_mem_mb": 1304.47998046875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 8.742127895355225,
+  "peak_mem_mb": 1304.47998046875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 8.741679668426514,
+  "peak_mem_mb": 1304.47998046875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.810944080352783,
+  "peak_mem_mb": 1268.60107421875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.73468828201294,
+  "peak_mem_mb": 1304.47998046875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 134.83407592773438,
+  "peak_mem_mb": 1307.9326171875,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c125_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 538.6030883789062,
+  "peak_mem_mb": 1308.28857421875,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c125_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 16.200960159301758,
+  "peak_mem_mb": 1354.4638671875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.74025583267212,
+  "peak_mem_mb": 1304.47998046875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c125_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 134.8987045288086,
+  "peak_mem_mb": 1304.572265625,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c125_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 538.7665710449219,
+  "peak_mem_mb": 1304.57958984375,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c125_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.298319816589355,
+  "peak_mem_mb": 1465.283203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.888288021087646,
+  "peak_mem_mb": 1252.27783203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 8.888783931732178,
+  "peak_mem_mb": 1252.27783203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 8.892224311828613,
+  "peak_mem_mb": 1252.27783203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.972143650054932,
+  "peak_mem_mb": 1216.39892578125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.899231910705566,
+  "peak_mem_mb": 1252.27783203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 137.2757797241211,
+  "peak_mem_mb": 1257.4599609375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c150_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 548.0906677246094,
+  "peak_mem_mb": 1257.9140625,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c150_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 16.57268714904785,
+  "peak_mem_mb": 1329.31201171875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.889344215393066,
+  "peak_mem_mb": 1252.27783203125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c150_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 137.5396499633789,
+  "peak_mem_mb": 1253.1953125,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c150_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 549.3581237792969,
+  "peak_mem_mb": 1253.251953125,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c150_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.55281639099121,
+  "peak_mem_mb": 1440.5673828125,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_pinhole_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.961488246917725,
+  "peak_mem_mb": 1259.4755859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_pinhole_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 8.975136280059814,
+  "peak_mem_mb": 1259.4755859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_pinhole_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 8.981279850006104,
+  "peak_mem_mb": 1259.4755859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_pinhole_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 9.051104068756104,
+  "peak_mem_mb": 1223.5966796875,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_dof16_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.954448223114014,
+  "peak_mem_mb": 1259.4755859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_dof16_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 137.84537506103516,
+  "peak_mem_mb": 1263.6904296875,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c175_dof16_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 549.6780395507812,
+  "peak_mem_mb": 1265.26171875,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c175_dof16_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.562111854553223,
+  "peak_mem_mb": 1405.06787109375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_mbcam48_gs_pinhole_time",
+  "mode": "pinhole",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 8.957295894622803,
+  "peak_mem_mb": 1259.4755859375,
+  "renders_per_frame": 1
+ },
+ {
+  "name": "e8_baselines_truck_c175_mbcam48_accum16_time",
+  "mode": "accum",
+  "samples": 16,
+  "status": "ok",
+  "gpu_ms_median": 137.1120376586914,
+  "peak_mem_mb": 1269.87109375,
+  "renders_per_frame": 16
+ },
+ {
+  "name": "e8_baselines_truck_c175_mbcam48_accum64_time",
+  "mode": "accum",
+  "samples": 64,
+  "status": "ok",
+  "gpu_ms_median": 547.6444091796875,
+  "peak_mem_mb": 1270.63037109375,
+  "renders_per_frame": 64
+ },
+ {
+  "name": "e8_baselines_truck_c175_mbcam48_dofgs_time",
+  "mode": "dofgs",
+  "samples": 1,
+  "status": "ok",
+  "gpu_ms_median": 17.63742446899414,
+  "peak_mem_mb": 1492.3837890625,
+  "renders_per_frame": 1
+ }
+]

@@ -375,8 +375,31 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 这类“逐高斯 CoC + 排序混�
   - 43 dB 附近已经接近参考图自身的 Monte Carlo 噪声（accum64 对 256 为 45.3 dB）。
   - 64 帧的点用 0008 二进制，256/1024 帧用 0009。两者的差别仅限于 FMA 合并造成的个别像素（P9 §2），对统计结果没有影响。
 
-### E8-S：完整基线集，速度（patch 0009）
-（结果待补：运行中，完成后填入 `results/e8/main_table.md` 的 Speed 部分和 `results/e8/speed/`。）
+### E8-S：完整基线集，速度（patch 0009，`results/e8/main_table.md` 的 Speed detail，`results/e8/speed/<tag>/`）
+- 设置：8 个相机、32 帧、8 帧预热，见 §2.4。98.1M 高斯时没有任何方法 OOM（A100 80 GB）。
+- 下表是每帧 GPU 时间（ms），景深 dof16 / 相机运动 mbcam48。累积缓冲的“一帧”包含 N 次完整渲染：
+
+| 方法 | truck 2.5M | x1 6.1M | x4 24.5M | x9 55.2M | x16 98.1M | 显存（x16） |
+|---|---|---|---|---|---|---|
+| 3DGS 针孔（gsplat） | 8.9 | 10.5 | 17.7 | 23.9 | 30.2 | 12.3 GB |
+| GPS 针孔 | 7.6 | 4.45 | 6.55 | 8.98 | 12.4 | 10.1 GB |
+| 3DGS 累积缓冲 N=16 | 137 / 137 | 162 / 162 | 281 / 281 | 367 / 355 | 502 / 482 | 12.3 GB |
+| 3DGS 累积缓冲 N=64 | 547 / 549 | 647 / 647 | 1125 / 1121 | 1459 / 1418 | 2051 / 1912 | 12.4 GB |
+| 3DGS + DOF-GS 式 CoC | 16.4 / 17.6 | 26.5 / 28.3 | 76.1 / 90.7 | 152 / 176 | **266 / 300** | 28.5 GB |
+| GPS + v1 矩匹配 | 7.1 / 6.9 | 4.45 / 4.37 | 6.75 / 6.63 | 9.06 / 8.84 | 12.6 / 12.3 | 10.1 GB |
+| **GPS + 交错 R=2（ours）** | 9.5 / 10.1 | 5.31 / 5.70 | 8.19 / 8.47 | 10.9 / 11.3 | **15.2 / 15.6** | 10.1 GB |
+| GPS + 交错 R=4 | 11.0 / 11.4 | 5.88 / 6.22 | 9.31 / 9.49 | 12.1 / 12.5 | 17.1 / 17.2 | 10.1 GB |
+
+- 相对 GPS 针孔：
+  - ours R=2：1.19–1.34 倍，与规模无关；
+  - DOF-GS 式：2.2 倍（truck）→ 5.9 → 11.6 → 17.0 → **21.5 倍**（x16 景深；运动模糊 24.2 倍），显存是我们的 2.8 倍；
+  - 累积缓冲 N=64：73–172 倍。
+- **单帧时间和收敛时间要分开说（必须写进论文）**：
+  - 我们单帧 5–15 ms，可以交互，但一帧是 1 spp 的随机帧，64 帧才到约 36 dB。
+  - 为此补测了低 N 的累积缓冲（`results/e8/accum_lowN.md`，换了种子，3 个相机 × 2 个种子）：N=4/8/16/32 时 dof16 为 28.5 / 32.2 / 36.7 / 40.7 dB，mbcam48 为 28.5 / 33.0 / 39.5 / 46.5 dB。
+  - 所以要出**一张约 36 dB 的静态图**：累积缓冲 N=16 只要 162 ms（x1）/ 502 ms（x16），我们 64 帧要 340 ms / 约 970 ms，**累积缓冲快约 2 倍**。
+  - 这是 GPS 本身的特性，不是我们引入的：GPS 针孔 64 帧要 285 ms，gsplat 针孔一张只要 10.5 ms。
+  - 合理的定位是：在 GPS 的交互式、渐进累积渲染里（单帧比 3DGS 快 2.4 倍，大场景同样如此），以 1.2–1.3 倍的单帧代价加入物理正确的景深和运动模糊，并收敛到参考图。论文的说法怎么定由方案 AI 决定（daily 10-27 §18）。
 
 ---
 
@@ -428,7 +451,8 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 这类“逐高斯 CoC + 排序混�
 | 多层偏差其余裁剪 | `results/e3/grids/grid_*.jpg`、`results/e8/quality/grids/grid_*.jpg` | 靠背、车架，景深和运动模糊 |
 | 裁剪区偏差柱状图 | `results/e3/plots/crop_bias.png` | 各方法的 lum_bias |
 | **偏差与方差权衡曲线** | `results/e8/quality_vs_frames.png` | PSNR/SSIM/LPIPS/FLIP 随 64/256/1024 帧变化，基线为水平线 |
-| 主表图 | `results/e8/main_figure.png` | 由 `eval/plots.py e8_table` 生成 |
+| 主表图 | `results/e8/main_figure.png` | 由 `eval/plots.py e8_table` 生成（画质 + 速度） |
+| 收敛时间核对 | `results/e8/accum_lowN.md` | 低 N 累积缓冲的画质和时间 |
 | R 消融和收敛 | `results/e1/plots/psnr_vs_frames_by_method.png`、`r_ablation.png` | 1–64 帧，R=1/2/4、r2_ld、moment |
 | 低帧数观感 | `results/e2/grid_*.jpg` | 补充材料：条纹而非重影 |
 | 规模曲线 | `results/e4/scaling_ratio.png` | 2.5 M–98 M 高斯的帧时间比 |
