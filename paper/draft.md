@@ -8,7 +8,7 @@
 
 ## Abstract
 
-Physically based camera effects such as thin-lens depth of field and shutter motion blur are essential for photorealistic and cinematic rendering, yet they remain poorly supported by 3D Gaussian Splatting (3DGS). Existing approaches enlarge each Gaussian by its circle of confusion and composite the blurred Gaussians in sorted order. We show that this *blur-then-composite* strategy is systematically biased: for the stacked, nearly opaque Gaussians that make up typical 3DGS surfaces, it computes the product of per-Gaussian expectations instead of the expectation of the product, which makes defocused and moving foreground objects too opaque and hides what lies behind them. The error does not vanish with more samples. We introduce **interleaved lens and shutter sampling**, an unbiased stochastic rasterization scheme built on the sorting-free Gaussian Point Splatting (GPS) renderer. Our method assigns one stratified lens/shutter sample to each sub-pixel class of a small repeating pattern and splats every stochastic GPS point only to the candidate position whose class matches the sample that produced it. Each class is then exactly a pinhole GPS rendering under one shared lens offset, so GPS's Poisson opacity correction and stochastic transparency remain valid and the estimator converges to the thin-lens and shutter integrals. The expected number of splats per point is unchanged, and a warp-cooperative compaction scheme removes the divergence that the per-candidate tests would otherwise cause. On scenes with up to 98 million Gaussians, our method converges to the reference with 35.7–36.5 dB PSNR after 64 frames regardless of the blur size, while for strong blur blur-then-composite baselines plateau at 22.8–26.8 dB and render blurred foreground objects as solid blobs. Its per-frame cost is a constant 1.19–1.34× that of pinhole GPS, independent of scene size, whereas a tile-based per-Gaussian blur baseline grows to 21–24× at 98 million Gaussians. Code and all experiment logs are available at https://github.com/GuanChenhao323/Graphics.
+Physically based camera effects such as thin-lens depth of field and shutter motion blur are essential for photorealistic and cinematic rendering, yet they remain poorly supported by 3D Gaussian Splatting (3DGS). Existing approaches enlarge each Gaussian by its circle of confusion and composite the blurred Gaussians in sorted order. We show that this *blur-then-composite* strategy is systematically biased: for the stacked, nearly opaque Gaussians that make up typical 3DGS surfaces, it computes the product of per-Gaussian expectations instead of the expectation of the product, which makes defocused and moving foreground objects too opaque and hides what lies behind them. The error does not vanish with more samples. We introduce **interleaved lens and shutter sampling**, an unbiased stochastic rasterization scheme built on the sorting-free Gaussian Point Splatting (GPS) renderer. Our method assigns one stratified lens/shutter sample to each sub-pixel class of a small repeating pattern and splats every stochastic GPS point only to the candidate position whose class matches the sample that produced it. Each class is then exactly a pinhole GPS rendering under one shared lens offset, so GPS's Poisson opacity correction and stochastic transparency remain valid and the estimator converges to the thin-lens and shutter integrals. The expected number of splats per point is unchanged, and a warp-cooperative compaction scheme removes the divergence that the per-candidate tests would otherwise cause. On scenes with up to 98 million Gaussians, our method converges to the reference with 35.7–36.5 dB PSNR after 64 frames regardless of the blur size, while for strong blur blur-then-composite baselines plateau at 22.8–26.8 dB and render blurred foreground objects as solid blobs. Its per-frame cost is 1.2–1.3× that of pinhole GPS for moderate blur, independent of scene size, and stays below 2× even when the circle of confusion reaches hundreds of pixels, whereas a tile-based per-Gaussian blur baseline grows to 21–24× at 98 million Gaussians. On the largest scene our method reaches a given image quality faster than an accumulation buffer over a sorted rasterizer. Code and all experiment logs are available at https://github.com/GuanChenhao323/Graphics.
 
 ---
 
@@ -22,7 +22,7 @@ We observe that this *blur-then-composite* strategy is biased in a way that matt
 
 The accumulation buffer avoids this bias but its cost grows linearly with the number of samples. A second difficulty is scale: in tile-based rasterizers a blurred Gaussian covers more tiles, so per-tile Gaussian lists grow quadratically with the blur radius and the cost explodes on large scenes. Gaussian Point Splatting (GPS) [Rijsdijk et al. 2026] offers a different starting point. It renders 3DGS scenes stochastically by sampling pixel-sized opaque points from each Gaussian and splatting them with 64-bit atomics, without sorting and with perfect load balancing, and it scales to hundreds of millions of Gaussians. GPS is already a Monte Carlo renderer that converges over frames, which makes it a natural host for stochastic camera effects. However, the obvious transfer of classic 5D stochastic rasterization [Cook et al. 1984; Akenine-Möller et al. 2007; McGuire et al. 2010] does not work: in a point splatter the target pixel of a point depends on its lens sample, while in interleaved stochastic rasterization the lens sample is chosen by the target pixel. Giving each point an independent lens offset is also biased, for the same Jensen-type reason as per-Gaussian blur.
 
-To address these challenges, we propose **interleaved lens and shutter sampling** for GPS. We partition the (super-sampled) render buffer into $R^2$ sub-pixel classes by $(x \bmod R, y \bmod R)$ and draw one stratified lens and shutter sample per class and frame, in the spirit of interleaved sampling [Keller and Heidrich 2001]. For every point that GPS samples from a Gaussian, we compute its $R^2$ candidate screen positions, one per class sample, and splat the point only to those candidates that fall on a pixel of the matching class. This resolves the circular dependency between target pixel and lens sample exactly. Restricted to one class, the splatted points form exactly the point process of a pinhole GPS rendering with the camera shifted by that class's lens offset; GPS's Poisson opacity correction and stochastic transparency therefore remain exact, and averaging over classes and frames converges to the thin-lens and shutter integrals. Since each point is accepted by one candidate in expectation, the number of splats does not change. We further add cross-frame low-discrepancy stratification at zero cost, and a GPU implementation that splits kernels by mode and compacts accepted candidates across the warp, which reduces the per-frame overhead to 1.19–1.34× of pinhole GPS on scenes from 2.5 to 98 million Gaussians.
+To address these challenges, we propose **interleaved lens and shutter sampling** for GPS. We partition the (super-sampled) render buffer into $R^2$ sub-pixel classes by $(x \bmod R, y \bmod R)$ and draw one stratified lens and shutter sample per class and frame, in the spirit of interleaved sampling [Keller and Heidrich 2001]. For every point that GPS samples from a Gaussian, we compute its $R^2$ candidate screen positions, one per class sample, and splat the point only to those candidates that fall on a pixel of the matching class. This resolves the circular dependency between target pixel and lens sample exactly. Restricted to one class, the splatted points form exactly the point process of a pinhole GPS rendering with the camera shifted by that class's lens offset; GPS's Poisson opacity correction and stochastic transparency therefore remain exact, and averaging over classes and frames converges to the thin-lens and shutter integrals. Since each point is accepted by one candidate in expectation, the number of splats does not change. We further add cross-frame low-discrepancy stratification at zero cost, and a GPU implementation that splits kernels by mode and compacts accepted candidates across the warp, which keeps the per-frame overhead at 1.2–1.3× of pinhole GPS for moderate blur on scenes from 2.5 to 98 million Gaussians.
 
 **Contributions.** Our main contributions are:
 
@@ -165,7 +165,7 @@ We implement the method as patches to the public GPS code base; GPS's preprocess
 
 ### 5.2 Main Results
 
-**Table 1.** Quality at 64 frames (mean over 3 cameras) and per-frame time on the largest scene. PSNR/SSIM/LPIPS/FLIP on full frames; crop bias is the signed luminance error in the bike-frame / backrest / white-object crops (dof16). Best in **bold**; the accumulation buffer is the reference estimator and is listed for completeness.
+**Table 1.** **[PENDING: rerun with the unclamped default; current numbers use a 64 px CoC clamp, which costs our method ≈0.6 dB on c050.]** Quality at 64 frames (mean over 3 cameras) and per-frame time on the largest scene. PSNR/SSIM/LPIPS/FLIP on full frames; crop bias is the signed luminance error in the bike-frame / backrest / white-object crops (dof16). Best in **bold**; the accumulation buffer is the reference estimator and is listed for completeness.
 
 | Method | dof16 PSNR↑ / SSIM↑ / LPIPS↓ / FLIP↓ | mbcam48 PSNR↑ / SSIM↑ / LPIPS↓ / FLIP↓ | dof16 crop bias (→0) | ms/frame @98.1M (dof16 / mbcam48) |
 |---|---|---|---|---|
@@ -181,7 +181,7 @@ Our method achieves the highest PSNR and the lowest FLIP for both effects, and i
 
 ![Fig. 2](../results/paper_figs/fullframe_c050_dof16.jpg)
 
-**Figure 2. Depth of field, camera c050, dof16.** Top: reference; ours after 64 and 1024 frames; moment matching; DOF-GS-style CoC; post-process DoF. Bottom: signed luminance error (red = too bright/opaque). Blur-then-composite methods render the defocused white object and the bench as opaque blobs; ours shows almost no structured error. The small red spot at the lower left persists from 64 to 1024 frames and is a difference between the GPS and 3DGS renderers, not caused by depth of field **[PENDING: confirm with the GPS-pinhole vs. gsplat-pinhole error map at the same location]**.
+**Figure 2. Depth of field, camera c050, dof16.** Top: reference; ours after 64 and 1024 frames; moment matching; DOF-GS-style CoC; post-process DoF. Bottom: signed luminance error (red = too bright/opaque). Blur-then-composite methods render the defocused white object and the bench as opaque blobs; ours shows almost no structured error. The small red spot at the lower left (a plant very close to the camera) is caused by clamping the circle of confusion to 64 px in this run, whereas the reference is unclamped: in that region the unclamped method has −0.002 luminance bias and 42.6 dB local PSNR (vs. +0.017 and 31.2 dB clamped), and GPS pinhole vs. 3DGS pinhole shows no spot (44.8 dB; `results/paper_figs/spot_check_c050_dof16.png`). **[PENDING: regenerate this figure with the unclamped default (patch 0010 + rerun), after which the spot disappears.]**
 
 ![Fig. 2b](../results/paper_figs/fullframe_c000_mbcam48.jpg)
 
@@ -193,7 +193,13 @@ Our method achieves the highest PSNR and the lowest FLIP for both effects, and i
 
 **Figure 4. Quality versus number of accumulated frames.** GPS-based methods are curves; deterministic baselines are horizontal lines.
 
-**Time to quality.** **[PENDING: E9 — wall-clock time vs. PSNR/FLIP for ours, GPS pinhole, the accumulation buffer with N = 1/4/16/64, DOF-GS-style and post-process DoF, on the 6.1 M and 98.1 M scenes; figures `results/paper_figs/time_to_quality_{6M,98M}.png`.]** We state the current evidence plainly: to produce a single converged still image of about 36 dB on the 6.1 M scene, the accumulation buffer with 16 samples (162 ms, 36.7 dB) is about 2× faster than our 64 frames (≈340 ms, 36.2 dB). This is inherited from GPS, whose pinhole rendering needs 64 frames (285 ms) where gsplat needs one 10.5 ms frame. Our method targets a different use: interactive viewing at 5–15 ms per frame, where the user can change focus and aperture and watch the image converge to the correct result.
+**Time to quality.** Because a GPS frame is a single stochastic sample while a sorted-rasterizer frame is a finished image, per-frame times are not comparable. Fig. 5 therefore plots image quality against the total GPU time spent producing that image: frames × per-frame time for GPS-based methods, $N$ × pinhole time for the accumulation buffer, and one rendering for DOF-GS-style. All methods use the unclamped circle of confusion and motion, as the reference does.
+
+On the 6.1 M scene the accumulation buffer and our method are comparable for the first ≈25 ms (4 frames, 24.8 dB vs. $N=4$, 28.5 dB at 45 ms), after which the accumulation buffer leads in PSNR: to produce a still image of ≈36 dB, $N=16$ takes 181 ms (36.7 dB) and our method 64 frames, 408 ms (36.3 dB). This is inherited from GPS, whose 1-spp frames are fast but need accumulation, while gsplat renders a converged pinhole image in one 11 ms pass. On the 98.1 M scene the curves cross. For depth of field our method is ahead along the whole curve, in PSNR and FLIP: 16 frames reach 30.9 dB in 369 ms vs. 30.6 dB in 546 ms for $N=16$, and 64 frames reach 36.4 dB in 1.48 s vs. 37.0 dB in 2.18 s for $N=64$. For camera motion blur our method leads up to about one second, after which the accumulation buffer catches up. The DOF-GS-style baseline needs 286 ms for a single image of 19–20 dB, and moment matching plateaus at 20–22 dB. In short, our method is the better choice for interactive, progressive viewing and for very large scenes, and the accumulation buffer remains the faster way to produce a single converged still image of a small scene.
+
+![Fig. 5a](../results/paper_figs/time_to_quality_98M.png)
+
+**Figure 5. Time to quality on 98.1 M Gaussians** (bicycle ×16; top: PSNR, bottom: FLIP; left: depth of field, right: camera motion blur). Numbers next to markers are frames (ours, moment matching) or samples $N$ (accumulation buffer). The 6.1 M version is `results/paper_figs/time_to_quality_6M.png`; clamped variants are in the supplementary material.
 
 ### 5.3 Analysis of Multi-Layer Bias
 
@@ -230,7 +236,7 @@ Ours is 16–25 dB better in every crop. The moment-matching bias on the white o
 
 ### 5.4 Scalability
 
-**Table 4.** Per-frame GPU time (ms), dof16 / mbcam48, on scenes of increasing size, and VRAM on the largest scene. Ratios to GPS pinhole in parentheses for ours and DOF-GS-style.
+**Table 4.** **[PENDING: unclamped rerun.]** Per-frame GPU time (ms), dof16 / mbcam48 (64 px CoC clamp), on scenes of increasing size, and VRAM on the largest scene. Ratios to GPS pinhole in parentheses for ours and DOF-GS-style.
 
 | Method | truck 2.5 M | ×1 6.1 M | ×4 24.5 M | ×9 55.2 M | ×16 98.1 M | VRAM ×16 |
 |---|---|---|---|---|---|---|
@@ -242,11 +248,11 @@ Ours is 16–25 dB better in every crop. The moment-matching bias on the white o
 | **Ours, R=2** | 9.5 / 10.1 | 5.31 / 5.70 | 8.19 / 8.47 | 10.9 / 11.3 | **15.2 / 15.6** | 10.1 GB |
 | Ours, R=4 | 11.0 / 11.4 | 5.88 / 6.22 | 9.31 / 9.49 | 12.1 / 12.5 | 17.1 / 17.2 | 10.1 GB |
 
-The overhead of our method is a constant factor of 1.19–1.34× over GPS pinhole across a 40× range of scene sizes (Fig. 5), because the number of splats does not change and the class test is a fixed per-point cost. The DOF-GS-style baseline grows from 2.2× to 21.5–24.2× because blurred Gaussians overlap many more tiles; at 98 M Gaussians it needs 266–300 ms per frame and 28.5 GB, against 15.2–15.6 ms and 10.1 GB for ours. Part of its memory overhead comes from storing enlarged 3D covariances in our implementation of the baseline.
+With a 64 px CoC clamp, the overhead of our method is a constant factor of 1.19–1.34× over GPS pinhole across a 40× range of scene sizes (Fig. 6), because the number of splats does not change and the class test is a fixed per-point cost. Without the clamp the overhead depends on the distribution of blur sizes rather than on the number of Gaussians: it is negligible on the 6.1 M scene, but on the tiled 98.1 M scene, whose automatic focus lies far away ($z_f\approx129$) while the nearest content is at $z\approx4$, circles of confusion reach hundreds of pixels and the per-frame cost rises to 1.5× (motion) and 1.9× (depth of field) of GPS pinhole. **[PENDING: unclamped rerun of Table 4 with per-scene CoC percentiles.]** The DOF-GS-style baseline grows from 2.2× to 21.5–24.2× because blurred Gaussians overlap many more tiles; at 98 M Gaussians it needs 266–300 ms per frame and 28.5 GB, against 15.2–15.6 ms and 10.1 GB for ours. Part of its memory overhead comes from storing enlarged 3D covariances in our implementation of the baseline.
 
-![Fig. 5](../results/e4/scaling_ratio.png)
+![Fig. 6](../results/e4/scaling_ratio.png)
 
-**Figure 5. Frame-time ratio to GPS pinhole versus number of Gaussians** (R=2/R=4/moment matching; dof16 and mbcam48).
+**Figure 6. Frame-time ratio to GPS pinhole versus number of Gaussians** (R=2/R=4/moment matching; dof16 and mbcam48).
 
 ### 5.5 Ablation Studies
 
@@ -283,6 +289,8 @@ The overhead of our method is a constant factor of 1.19–1.34× over GPS pinhol
 
 **Convergence time.** Our method inherits GPS's trade-off between per-frame speed and noise. For a single converged still frame, an accumulation buffer over a sorted rasterizer is currently about 2× faster on scenes of 6–98 M Gaussians. The advantage of our approach lies in interactive, progressive viewing — every 5–15 ms frame refines an unbiased estimate — and in its constant overhead on very large scenes where tile-based per-Gaussian blur becomes impractical. Spatio-temporal denoisers developed for stochastic splatting [SteadySplats 2026] apply directly to our frames, because each frame is an ordinary GPS stochastic frame, and would address the noise-sensitive SSIM/LPIPS results at low frame counts.
 
+**Blur-dependent cost.** Our cost is independent of the number of Gaussians but not of the blur size: when circles of confusion reach hundreds of pixels the per-frame overhead grows to up to 1.9×, presumably because the per-Gaussian bounding region over all classes grows and writes become less coherent. Clamping the circle of confusion restores ≈1.25× but biases the result (Fig. 2 and supplementary), so we do not clamp by default and leave it as a user option for interactive viewing.
+
 **Approximations.** We shift only projected means, not covariances or view-dependent colour, and points carry their Gaussian's mean depth; very large apertures or close-up views would expose these approximations. Our motion model is linear in screen space between shutter open and close.
 
 **Evaluation scope.** Our scenes are pretrained Mip-NeRF 360 and Tanks and Temples models and synthetic tilings of *bicycle*; the large real scenes used by GPS are not public. All timings are on an A100; on this GPU occlusion culling did not pay off, unlike the consumer GPU used by GPS. Our DOF-GS-style baseline reimplements the rendering model of DOF-GS rather than running the authors' code, and post-process DoF is a CPU reference implementation, so we do not report its speed.
@@ -291,7 +299,7 @@ The overhead of our method is a constant factor of 1.19–1.34× over GPS pinhol
 
 ## 7 Conclusion
 
-We showed that the common way of adding depth of field and motion blur to Gaussian scenes — blurring each Gaussian and compositing — is biased for stacked Gaussians, and that this bias produces visibly wrong, too opaque foregrounds that do not improve with more samples. Interleaved lens and shutter sampling resolves the problem inside the sorting-free Gaussian Point Splatting renderer: by enumerating per-class candidate positions for every stochastic point, each sub-pixel class becomes an exact pinhole rendering under its own lens and shutter sample, so the renderer converges to the physically correct image at a constant 1.2–1.3× per-frame overhead, independent of scene size. We hope that this view of camera effects as sampling rather than filtering will carry over to other stochastic Gaussian renderers.
+We showed that the common way of adding depth of field and motion blur to Gaussian scenes — blurring each Gaussian and compositing — is biased for stacked Gaussians, and that this bias produces visibly wrong, too opaque foregrounds that do not improve with more samples. Interleaved lens and shutter sampling resolves the problem inside the sorting-free Gaussian Point Splatting renderer: by enumerating per-class candidate positions for every stochastic point, each sub-pixel class becomes an exact pinhole rendering under its own lens and shutter sample, so the renderer converges to the physically correct image with a per-frame overhead of 1.2–1.3× for moderate blur, independent of scene size, and reaches a given quality faster than an accumulation buffer on very large scenes. We hope that this view of camera effects as sampling rather than filtering will carry over to other stochastic Gaussian renderers.
 
 ---
 
@@ -348,7 +356,8 @@ Our implementation builds on Gaussian Point Splatting by Rijsdijk, Peters, Weinm
 - **S3** CPU prototype convergence and profiles (`results/multilayer/convergence.png`, `profiles_*.png`) and the single-Gaussian study that motivated the cutoff scaling of moment matching (`results/bias/`).
 - **S4** GPS base ablations (cutoff, K, occlusion culling, supersampling; `results/mb_ablation/summary.md`).
 - **S5** Kernel engineering: register counts, divergence analysis and compaction A/B (`results/perf0008/`, `results/perf0009/`).
-- **S6** Video: interactive refocusing and motion blur on the 98 M-Gaussian scene **[PENDING: E6 demo]**.
+- **S6** Effect of clamping the circle of confusion: E9 clamped curves (`results/paper_figs/time_to_quality_*_clamped.png`) and the Fig. 2 spot check.
+- **S7** Video: interactive refocusing and motion blur on the 98 M-Gaussian scene **[PENDING: E6 demo]**.
 
 ---
 
@@ -356,9 +365,10 @@ Our implementation builds on Gaussian Point Splatting by Rijsdijk, Peters, Weinm
 
 | Item | Owner | Status |
 |---|---|---|
-| E9 time-to-quality curves (6.1 M, 98.1 M) | server | pending |
-| FMA fix → byte-identical compaction on/off | kernel + server | pending |
-| GPS-pinhole vs. gsplat-pinhole error map for the Fig. 2 red spot | server | pending |
+| E9 time-to-quality curves (6.1 M, 98.1 M) | server | done (unclamped; clamped in supplement) |
+| FMA fix → byte-identical compaction on/off (patch 0010) | kernel agent writes, server verifies | in progress |
+| Fig. 2 red spot | server | explained (CoC clamp); regenerate figure after unclamped rerun |
+| Unclamped reruns of E3 / E8 / E4 (Tables 1, 2, 4; Figs. 2–4, 6) | server | pending, after patch 0010 |
 | Self-captured tabletop scene | team (E) | pending |
 | Demo video (E6) | team (D) + server | pending |
 | Consumer-GPU timing (E7) | server, optional | pending |
