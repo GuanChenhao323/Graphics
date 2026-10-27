@@ -4,8 +4,9 @@
 #   python eval/run_eval.py eval/configs/e4_scaling_v2.yaml --steps jobs,gps     # every scene
 #   python eval/run_eval.py eval/configs/e4_scaling_v2.yaml --scene x4 --steps jobs,gps
 #   python eval/plots.py scaling runs/e4_scaling_v2_* --out results/e4
-# Pass: dof16 / mbcam48 (R=4) overhead vs pinhole <= 15 %. The moment method is included for
-# the v1 comparison (GPS-only and cheap); drop it from `methods` to save time.
+# Pass (plan v2 Sec. 25, patch 0008): dof16 / mbcam48 with R=2 (default frame sampler) overhead vs
+# pinhole <= 30 %; R=4 reported only. The moment method is included for the v1 comparison
+# (GPS-only and cheap); drop it from `methods` to save time.
 # bicycle_dc_xN = bicycle tiled N times with degree-0 colour only (eval/tools/replicate_scene.py --drop-sh).
 name: e4_scaling_v2
 scene: {model_path: data/synthetic/bicycle_dc_x1, width: 1920}
@@ -32,6 +33,7 @@ effects:
   - name: mbcam48
     motion: {camera_shift_px: 48}
 methods:
+  - {name: r2, method: interleaved, interleave: 2}
   - {name: r4, method: interleaved, interleave: 4}
   - {name: moment, method: moment}
 variants:

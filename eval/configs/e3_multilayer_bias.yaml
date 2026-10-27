@@ -43,6 +43,7 @@ effects:
     reference_samples: 128
 methods:
   - {name: moment, method: moment}
+  - {name: r2, method: interleaved, interleave: 2}          # default R since plan v2 Sec. 25
   - {name: r4, method: interleaved, interleave: 4}
 baselines:
   - {name: dofgs, script: dofgs_gsplat, effects: [dof16]}

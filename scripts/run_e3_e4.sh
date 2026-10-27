@@ -58,7 +58,7 @@ copy_small() {
 E3="$RUNS/e3_multilayer_bias"
 
 if [ "$WHAT" = all ] || [ "$WHAT" = e3 ]; then
-  echo "=== E3: foreground-crop bias: moment vs interleaved R=4 vs DOF-GS-style baseline ==="
+  echo "=== E3: foreground-crop bias: moment vs interleaved R=2/R=4 vs DOF-GS-style baseline ==="
   for r in "$T4_RUN" "$MB_RUN"; do
     [ -f "$r/jobs_ref.json" ] || { echo "reference source $r not found (T4_RUN / MB_RUN)"; [ "${ALLOW_REF_RENDER:-0}" = 1 ] || exit 1; }
   done
@@ -66,15 +66,15 @@ if [ "$WHAT" = all ] || [ "$WHAT" = e3 ]; then
   python eval/run_eval.py eval/configs/e3_multilayer_bias.yaml --out "$E3" --reference-from "$REF_FROM"
   check_echo "$E3"
   copy_small "$E3" results/e3
-  # triptychs moment | R=4 | DOF-GS | reference for every crop (rows 1/4/16/64 frames)
-  python eval/tools/ghosting_grid.py "$E3" --auto --cols moment r4 dofgs ref --frames 1 4 16 64 \
+  # grids moment | R=2 | R=4 | DOF-GS | reference for every crop (rows 1/4/16/64 frames)
+  python eval/tools/ghosting_grid.py "$E3" --auto --cols moment r2 r4 dofgs ref --frames 1 4 16 64 \
     --out-dir results/e3/grids
   echo "bar chart: results/e3/plots/crop_bias.png; table: results/e3/summary.md (Crop regions)"
   echo "crop rectangles can be refined against the PFMs: python eval/metrics.py --ref R --test T --crop x0,y0,x1,y1"
 fi
 
 if [ "$WHAT" = all ] || [ "$WHAT" = e4 ]; then
-  echo "=== E4: scaling, pinhole / dof16 / mbcam48 x {R=4, moment}, occlusion culling off ==="
+  echo "=== E4: scaling, pinhole / dof16 / mbcam48 x {R=2, R=4, moment}, occlusion culling off ==="
   SYNTH="${SYNTH:-$ROOT/data/synthetic}"
   for n in 1 4 9 16; do
     d="$ROOT/data/synthetic/bicycle_dc_x$n"
@@ -94,7 +94,7 @@ if [ "$WHAT" = all ] || [ "$WHAT" = e4 ]; then
     mkdir -p "results/e4/per_scene/e4_scaling_v2_$t"
     cp "$RUNS/e4_scaling_v2_$t/gps/run_summary.json" "results/e4/per_scene/e4_scaling_v2_$t/" 2>/dev/null || true
   done
-  echo "overhead vs pinhole (<= 1.15): results/e4/scaling_ratio.json / scaling_ratio.png"
+  echo "overhead vs pinhole (R=2 <= 1.30): results/e4/scaling_ratio.json / scaling_ratio.png"
   echo "frame images are not needed for timing: rm -f $RUNS/e4_scaling_v2_*/gps/*.pfm to free space"
 fi
 echo "done: results/e3 results/e4"
