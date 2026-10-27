@@ -142,16 +142,14 @@ def expected_coverage(g: Gaussian2D, width, height, **kw):
 # ---------------------------------------------------------------------------
 # Monte-Carlo sampler (mirrors the CUDA loop)
 # ---------------------------------------------------------------------------
-def sample_points(rng, g: Gaussian2D, n_spp: int, corrected=True, exact_li2=True,
-                  poisson="exact", k_group: int = 1):
-    """Draw GPS points for n_spp independent frames.
+def sample_offsets(rng, alpha: float, lam: float, n_spp: int, corrected=True, exact_li2=True,
+                   poisson="exact", k_group: int = 1):
+    """Poisson point counts and (corrected) standard-normal pairs, as in splatGaussianPoint.
 
-    Returns (spp_index, ix, iy) of the points *before* acceptance tests.
-    k_group emulates GPS's K = ss^2 point grouping (reduce_point_count): the
-    Poisson count is divided by K with stochastic rounding and each thread
-    draws K points.
+    Returns (spp_index, xx, yy): xx, yy are the offsets *before* the Cholesky map.
+    The order of the RNG draws (counts, [grouping], u0, u1) is fixed: every
+    rendering mode below consumes the generator identically for the same scene.
     """
-    lam = expected_points(g, corrected)
     if poisson == "exact":
         n = rng.poisson(lam, size=n_spp)
     else:
@@ -165,11 +163,24 @@ def sample_points(rng, g: Gaussian2D, n_spp: int, corrected=True, exact_li2=True
     u0 = rng.random(total)
     u1 = rng.random(total)
     if corrected:
-        r = corrected_radius(u0, g.alpha, exact=exact_li2)
+        r = corrected_radius(u0, alpha, exact=exact_li2)
     else:
         r = box_muller_radius(u0)
     th = 2 * np.pi * u1
-    xx, yy = r * np.cos(th), r * np.sin(th)
+    return spp, r * np.cos(th), r * np.sin(th)
+
+
+def sample_points(rng, g: Gaussian2D, n_spp: int, corrected=True, exact_li2=True,
+                  poisson="exact", k_group: int = 1):
+    """Draw GPS points for n_spp independent frames.
+
+    Returns (spp_index, ix, iy) of the points *before* acceptance tests.
+    k_group emulates GPS's K = ss^2 point grouping (reduce_point_count): the
+    Poisson count is divided by K with stochastic rounding and each thread
+    draws K points.
+    """
+    lam = expected_points(g, corrected)
+    spp, xx, yy = sample_offsets(rng, g.alpha, lam, n_spp, corrected, exact_li2, poisson, k_group)
     c0, c1, c2 = g.chol_gps()
     px = g.mean[0] + c0 * xx
     py = g.mean[1] + c1 * xx + c2 * yy
@@ -232,3 +243,158 @@ def splat_atomic_min(buffer, flat_index, keys):
     """np.minimum.at is an exact emulation of a scatter of 64-bit atomicMin."""
     np.minimum.at(buffer, flat_index, keys)
     return buffer
+
+
+# ---------------------------------------------------------------------------
+# multi-Gaussian frame renderer with camera effects (plan v2)
+# ---------------------------------------------------------------------------
+# Rendering modes (``mode`` argument of render_frame_chunks):
+#   "pinhole"           plain GPS
+#   "moment" / "ours"   plan v1: per-Gaussian moment-matched blur (dof_footprint.blur_footprint,
+#                       mass-conserving alpha_b, scaled cutoff), then pinhole GPS
+#   "per_point_offset"  pinhole Gaussian, every point gets its own lens sample
+#   "interleaved"       plan v2 Sec. 2: R*R lens samples per frame (interleave.make_samples);
+#                       each point tests all R*R classes and is splatted to pixel_s only if
+#                       class_of(pixel_s) == s
+#   "shared"            one lens sample per frame for all Gaussians == interleaved with R = 1
+SENTINEL = np.uint64(0xFFFFFFFFFFFFFFFF)
+MODES = ("pinhole", "moment", "ours", "per_point_offset", "interleaved", "shared")
+
+
+@dataclass
+class Splat:
+    """A projected Gaussian: pinhole screen mean / covariance (render-buffer px), view depth."""
+    mean: np.ndarray
+    cov: np.ndarray
+    alpha: float
+    depth: float
+    color: np.ndarray
+    cutoff: float = 1.0 / 255.0
+
+    def gaussian(self, mean=None) -> Gaussian2D:
+        return Gaussian2D(mean=self.mean if mean is None else mean, cov=self.cov,
+                          alpha=self.alpha, cutoff=self.cutoff)
+
+
+@dataclass
+class LensCamera:
+    """Thin lens in render-buffer pixels: shift = f_px * a * (1/z_f - 1/z), |a| <= aperture."""
+    f_px: tuple = (1000.0, 1000.0)
+    focus: float = 1.0
+    aperture: float = 0.0
+    z_far: float = 100.0
+
+    def coc(self, depth):
+        return float(self.f_px[1] * self.aperture * abs(1.0 / depth - 1.0 / self.focus))
+
+
+def _accept(mx, my, cov, alpha, cutoff, ix, iy, width, height):
+    """GPS acceptance (buffer, 16-px tile-aligned 3-sigma rectangle, corner cutoff) for
+    points at integer pixels (ix, iy) of a Gaussian with per-point mean (mx, my)."""
+    keep = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
+    ex = np.ceil(TRUNC_STD * np.sqrt(cov[0, 0]))
+    ey = np.ceil(TRUNC_STD * np.sqrt(cov[1, 1]))
+    keep &= (ix >= np.floor((mx - ex) / TILE) * TILE) & (ix < np.ceil((mx + ex) / TILE) * TILE)
+    keep &= (iy >= np.floor((my - ey) / TILE) * TILE) & (iy < np.ceil((my + ey) / TILE) * TILE)
+    inv = np.linalg.inv(cov)
+    dx = ix - mx
+    dy = iy - my
+    m = inv[0, 0] * dx * dx + 2 * inv[0, 1] * dx * dy + inv[1, 1] * dy * dy
+    keep &= alpha * np.exp(-0.5 * m) >= cutoff
+    return keep
+
+
+def _uniform_disc(rng, n):
+    r = np.sqrt(rng.random(n))
+    th = 2 * np.pi * rng.random(n)
+    return np.stack([r * np.cos(th), r * np.sin(th)], axis=-1)
+
+
+def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, cam=None,
+                        seed=0, frame_seed0=0, background=(1.0, 1.0, 1.0), chunk=256,
+                        corrected=True, exact_li2=True, poisson="exact"):
+    """Render n_frames independent GPS frames; yields (rgb (F,H,W,3) float32, hit (F,H,W) bool).
+
+    Each frame is resolved from a 64-bit (depth | colour) buffer with atomicMin semantics.
+    ``seed`` seeds the numpy generator used for point counts / offsets (and for the per-point
+    lens samples); frame f of the sequence uses interleave.make_samples(R, aperture,
+    frame_seed0 + f) for its lens samples.
+    """
+    from dof_footprint import blur_footprint
+    from interleave import clamp_R, class_of, make_samples_batch, shifted_mean
+
+    if mode not in MODES:
+        raise ValueError(mode)
+    if mode == "shared":
+        mode, R = "interleaved", 1
+    if mode == "ours":
+        mode = "moment"
+    if mode == "interleaved":
+        R = clamp_R(R)                     # 1, 2 or 4, as in make_samples
+    cam = cam or LensCamera()
+    rng = np.random.default_rng(seed)
+    npix = width * height
+    bg = np.asarray(background, dtype=np.float32)
+    f_px = np.asarray(cam.f_px, dtype=np.float64)
+
+    # per-splat sampling Gaussians (moment mode replaces them by the blurred footprints)
+    prep = []
+    for sp in splats:
+        g = sp.gaussian()
+        if mode == "moment" and cam.aperture > 0:
+            fp = blur_footprint(sp.mean, sp.cov, sp.alpha, coc=cam.coc(sp.depth), scale_cutoff=True)
+            g = Gaussian2D(mean=fp.mean, cov=fp.cov, alpha=float(fp.alpha), cutoff=float(fp.alpha_cutoff))
+        key = pack(sp.depth / cam.z_far, np.asarray(sp.color)[None])[0]
+        prep.append((sp, g, expected_points(g, corrected), g.chol_gps(), key))
+
+    done = 0
+    while done < n_frames:
+        F = min(chunk, n_frames - done)
+        if mode == "interleaved":
+            n = R * R
+            seeds = np.arange(frame_seed0 + done, frame_seed0 + done + F, dtype=np.uint64)
+            lens, _ = make_samples_batch(R, cam.aperture, seeds)        # (F, n, 2)
+        all_idx, all_key = [], []
+        for sp, g, lam, (c0, c1, c2), key in prep:
+            fr, xx, yy = sample_offsets(rng, g.alpha, lam, F, corrected, exact_li2, poisson)
+            ox = c0 * xx
+            oy = c1 * xx + c2 * yy
+            if mode in ("pinhole", "moment"):
+                mx = np.full(fr.shape, g.mean[0])
+                my = np.full(fr.shape, g.mean[1])
+                ix = np.floor(g.mean[0] + ox).astype(np.int64)
+                iy = np.floor(g.mean[1] + oy).astype(np.int64)
+            elif mode == "per_point_offset":
+                a = _uniform_disc(rng, fr.shape[0]) * cam.aperture
+                mu = shifted_mean(g.mean[None], sp.depth, cam.focus, f_px, a)
+                mx, my = mu[:, 0], mu[:, 1]
+                ix = np.floor(mx + ox).astype(np.int64)
+                iy = np.floor(my + oy).astype(np.int64)
+            else:  # interleaved
+                mu_s = shifted_mean(g.mean[None, None], sp.depth, cam.focus, f_px, lens)  # (F, n, 2)
+                mxs = mu_s[fr, :, 0]
+                mys = mu_s[fr, :, 1]                                           # (P, n)
+                cx = np.floor(mxs + ox[:, None]).astype(np.int64)
+                cy = np.floor(mys + oy[:, None]).astype(np.int64)
+                ok = class_of(cx, cy, R) == np.arange(n)[None, :]
+                p_i, s_i = np.nonzero(ok)
+                fr = fr[p_i]
+                mx, my = mxs[p_i, s_i], mys[p_i, s_i]
+                ix, iy = cx[p_i, s_i], cy[p_i, s_i]
+            keep = _accept(mx, my, g.cov, g.alpha, g.cutoff, ix, iy, width, height)
+            all_idx.append(fr[keep] * npix + iy[keep] * width + ix[keep])
+            all_key.append(np.full(int(keep.sum()), key, dtype=np.uint64))
+        buf = np.full(F * npix, SENTINEL, dtype=np.uint64)
+        if all_idx:
+            splat_atomic_min(buf, np.concatenate(all_idx), np.concatenate(all_key))
+        hit = buf != SENTINEL
+        rgb = unpack_rgb(buf).astype(np.float32)
+        rgb[~hit] = bg
+        yield rgb.reshape(F, height, width, 3), hit.reshape(F, height, width)
+        done += F
+
+
+def render_frames(splats, width, height, n_frames, **kw):
+    """All frames at once: (rgb (n,H,W,3), hit (n,H,W))."""
+    parts = list(render_frame_chunks(splats, width, height, n_frames, **kw))
+    return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
