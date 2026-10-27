@@ -87,6 +87,8 @@ __device__ float __expf(float); __device__ float __logf(float); __device__ float
 __device__ void __sincosf(float, float*, float*); __device__ int __float2int_rn(float); __device__ int __float2int_rd(float);
 __device__ int __ffs(int); __device__ float __fadd_rd(float, float);
 __device__ float __fdividef(float, float); __device__ float __powf(float, float);
+__device__ float __fmaf_rn(float, float, float); __device__ float __fmul_rn(float, float);
+__device__ float __fadd_rn(float, float); __device__ float __fsub_rn(float, float);
 __device__ unsigned long long atomicMin(unsigned long long*, unsigned long long);
 __device__ unsigned long long atomicCAS(unsigned long long*, unsigned long long, unsigned long long);
 __device__ unsigned atomicAdd(unsigned*, unsigned); __device__ int atomicAdd(int*, int); __device__ float atomicAdd(float*, float);

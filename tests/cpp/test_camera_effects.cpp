@@ -35,6 +35,14 @@
 //         (j) both schedules produce the same multiset of splats (lane, draw, class, pixel, pass,
 //             depth | colour) for random frames / Gaussians, culled lanes, partial last warps and
 //             odd numbers of draws per thread; also prints splat-body rounds per draw
+//         (k) [patch 0010] the consumer's class test, recomputed from the shuffled q0 and the staged
+//             words, reproduces the source lane's hit for every consumed hit
+//       [patch 0010] Both schedules call the kernels' explicitly rounded helpers (GpsDof::sample_factor,
+//       sample_point, class_hit, class_splat, splat_conic / splat_extent, motion_segment,
+//       depth_quantize), i.e. the same arithmetic as the device code, with std::fma for fma_rn.
+//
+// Build with -ffp-contract=off (tests/test_camera_effects_parity.py does): the host versions of
+// GpsDof::mul_rn / add_rn / sub_rn are plain float operations and must not be fused by the compiler.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -133,8 +141,9 @@ struct Case {
 	bool motion;                             // kernel instance MOTION (per frame in GPS)
 };
 
+// [patch 0010] the kernels' extent helper (GAUSSIAN_TRUNCATION_STD = 3)
 glm::vec2 ext_of(const glm::vec3& cov) {
-	return glm::vec2(std::ceil(3.0f * std::sqrt(cov.x)), std::ceil(3.0f * std::sqrt(cov.z)));
+	return GpsDof::splat_extent(cov, 3.0f);
 }
 
 // the kernel's per-Gaussian constants and its class_point lambda
@@ -148,8 +157,8 @@ struct Kern {
 		g_max = GpsDof::defocus_g_max(c.p);
 		inv_zf = 1.0f / c.p.focus_distance;
 		base = c.motion ? c.p_open : c.p_close;
-		motion = c.motion ? c.p_close - c.p_open : glm::vec2(0.0f);
-		dz = c.motion ? c.z_close - c.z_open : 0.0f;
+		motion = c.motion ? GpsDof::motion_segment(c.p_open, c.p_close) : glm::vec2(0.0f);
+		dz = c.motion ? GpsDof::sub_rn(c.z_close, c.z_open) : 0.0f;
 		g = (!c.motion && dof) ? GpsDof::defocus_g(inv_zf, c.z_close, g_max) : 0.0f;
 	}
 	glm::vec2 point(const int s, const glm::vec2& b) const {
@@ -208,7 +217,7 @@ int accepted(const Case& c, const glm::vec2& off) {
 		if (GpsDof::class_of(x, y, R) != s) ++fail_class;
 		const glm::vec2 m = k.point(s, k.base);
 		glm::ivec2 bmin, bmax;
-		if (!GpsDof::tile_bounds(m - ext, m + ext, c.W, c.H, bmin, bmax)) continue;
+		if (!GpsDof::class_tile_bounds(m, ext, c.W, c.H, bmin, bmax)) continue;
 		if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) continue;
 		++n;
 	}
@@ -272,7 +281,7 @@ int run_selfcheck() {
 			const double scale = 1.0 + std::fabs(mr.x) + std::fabs(mr.y) + std::fabs(m.x - k.base.x) + std::fabs(m.y - k.base.y);
 			worst_mean = std::fmax(worst_mean, std::fmax(std::fabs(m.x - mr.x), std::fabs(m.y - mr.y)) / scale);
 			glm::ivec2 bmin, bmax;
-			if (!GpsDof::tile_bounds(m - ext, m + ext, c.W, c.H, bmin, bmax)) continue;
+			if (!GpsDof::class_tile_bounds(m, ext, c.W, c.H, bmin, bmax)) continue;
 			++n_union;
 			if (!uvis || bmin.x < umin.x || bmin.y < umin.y || bmax.x > umax.x || bmax.y > umax.y) ++fail_union;
 		}
@@ -342,19 +351,13 @@ int run_selfcheck() {
 // Both schedules run the same splat body; the compacted one only sees what the kernel transports.
 // ---------------------------------------------------------------------------------------------
 
-constexpr int kDepthShift = 36; // DEPTH_SHIFT of GPS's config.h (COLOR_BITS)
+constexpr int kDepthShift = 36;                          // DEPTH_SHIFT of GPS's config.h (COLOR_BITS)
+constexpr uint64_t kDepthMax = (1ull << 28) - 1;         // DEPTH_MAX of GPS's config.h
+constexpr float kNear = 0.2f, kFar = 10000.0f;           // GPS's near / far plane
 
-// stand-in for CudaMath::convert_view_depth (device only): any deterministic map works here
+// [patch 0010] the kernels' depth word: GpsDof::depth_quantize << DEPTH_SHIFT
 uint64_t depth_word(const float z) {
-	const double d = std::fmin(std::fmax(static_cast<double>(z) * 1.0e5, 0.0), static_cast<double>((1ull << 28) - 1));
-	return static_cast<uint64_t>(d) << kDepthShift;
-}
-
-// CudaMath::gaussian_value (host copy; __expf -> expf)
-float gaussian_value_host(const glm::vec3& conic, const glm::vec2& d) {
-	const float sigma = -0.5f * (conic.x * d.x * d.x + conic.z * d.y * d.y) - conic.y * d.x * d.y;
-	if (sigma > 0.0f) return 0.0f;
-	return std::exp(sigma);
+	return GpsDof::depth_quantize(z, kNear, kFar, kDepthMax) << kDepthShift;
 }
 
 struct WFrame {
@@ -369,13 +372,34 @@ struct WFrame {
 		if (motion) return GpsDof::class_point<true, false>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
 		return GpsDof::class_point<false, true>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
 	}
-	int cls(const int x, const int y) const { return class_test(R, x, y); }
+	// [patch 0010] the kernels' class test, GpsDof::class_hit<R, MOTION, DOF>
+	template<int RR>
+	bool hit_r(const int s, const glm::vec2& q0, const float g, const glm::vec2& mot, const float zo, const float dz) const {
+		const float lx = T.lens_px_x[s], ly = T.lens_px_y[s], t = T.shutter[s];
+		if (motion && dof) return GpsDof::class_hit<RR, true, true>(lx, ly, t, s, q0, g, mot, zo, dz, inv_zf, g_max);
+		if (motion) return GpsDof::class_hit<RR, true, false>(lx, ly, t, s, q0, g, mot, zo, dz, inv_zf, g_max);
+		return GpsDof::class_hit<RR, false, true>(lx, ly, t, s, q0, g, mot, zo, dz, inv_zf, g_max);
+	}
+	bool hit(const int s, const glm::vec2& q0, const float g, const glm::vec2& mot, const float zo, const float dz) const {
+		return R == 4 ? hit_r<4>(s, q0, g, mot, zo, dz) : hit_r<2>(s, q0, g, mot, zo, dz);
+	}
+	// [patch 0010] the kernels' splat body, GpsDof::class_splat<MOTION, DOF>
+	bool splat(const int s, const glm::vec2& q0, const glm::vec2& base, const float g, const glm::vec2& mot, const float zo,
+		const float dz, const glm::vec2& ext, const glm::vec3& conic, const float opacity, int& x, int& y, float& z_s) const {
+		const float lx = T.lens_px_x[s], ly = T.lens_px_y[s], t = T.shutter[s];
+		if (motion && dof)
+			return GpsDof::class_splat<true, true>(lx, ly, t, q0, base, g, mot, zo, dz, inv_zf, g_max, ext, conic, opacity, W, H, x, y, z_s);
+		if (motion)
+			return GpsDof::class_splat<true, false>(lx, ly, t, q0, base, g, mot, zo, dz, inv_zf, g_max, ext, conic, opacity, W, H, x, y, z_s);
+		return GpsDof::class_splat<false, true>(lx, ly, t, q0, base, g, mot, zo, dz, inv_zf, g_max, ext, conic, opacity, W, H, x, y, z_s);
+	}
 };
 
 // one lane's Gaussian and the kernel's per-thread constants
 struct WLane {
 	bool valid = false;
-	float c0 = 0, c1 = 0, c2 = 0, g = 0, dz = 0, z_open = 0, opacity = 0;
+	GpsDof::SampleFactor L{ 0.0f, 0.0f, 0.0f };
+	float g = 0, dz = 0, z_open = 0, opacity = 0;
 	glm::vec2 base{ 0.0f }, motion{ 0.0f }, ext{ 0.0f };
 	glm::vec3 conic{ 0.0f };
 	uint64_t color = 0, depth_close = 0;
@@ -399,34 +423,27 @@ struct SplatRec {
 	}
 };
 
+// [patch 0010] q0 = base + L xy, GpsDof::sample_point as in both kernels
 glm::vec2 q0_of(const WLane& L, const glm::vec2& xy) {
-	return glm::vec2(L.base.x + L.c0 * xy.x, L.base.y + L.c1 * xy.x + L.c2 * xy.y);
+	return GpsDof::sample_point(L.base, L.L, xy.x, xy.y);
 }
 
 uint32_t class_mask(const WFrame& F, const WLane& L, const glm::vec2& q0) {
 	uint32_t m = 0u;
-	for (int s = 0; s < F.R * F.R; ++s) {
-		const glm::vec2 q = F.point(s, q0, L.g, L.motion, L.z_open, L.dz);
-		m |= (F.cls(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y)) == s ? 1u : 0u) << s;
-	}
+	for (int s = 0; s < F.R * F.R; ++s)
+		m |= (F.hit(s, q0, L.g, L.motion, L.z_open, L.dz) ? 1u : 0u) << s;
 	return m;
 }
 
-// the splat body of the accept loop (patch 0008's splat_at after the class test), for explicit
-// Gaussian constants; returns true and fills rec if the candidate reaches the depth test / atomic
+// the splat body of the accept loop (GpsDof::class_splat, then the depth word), for explicit Gaussian
+// constants; returns true and fills rec if the candidate reaches the depth test / atomic
 bool splat_body(const WFrame& F, const int s, const glm::vec2& q0, const glm::vec2& base, const float g, const glm::vec2& mot,
 	const float zo, const float dz, const glm::vec2& ext, const glm::vec3& conic, const float opacity,
 	const uint64_t depth_close, const uint64_t color, const int pass, SplatRec& rec) {
-	const glm::vec2 q = F.point(s, q0, g, mot, zo, dz);
-	const int x = GpsDof::floor_to_int(q.x), y = GpsDof::floor_to_int(q.y);
-	const glm::vec2 m = F.point(s, base, g, mot, zo, dz);
-	glm::ivec2 bmin, bmax;
-	if (!GpsDof::tile_bounds(m - ext, m + ext, F.W, F.H, bmin, bmax)) return false;
-	if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return false;
-	const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
-	const float alpha = opacity * gaussian_value_host(conic, delta);
-	if (alpha < GPSDOF_ALPHA_CUTOFF) return false;
-	const uint64_t depth = F.motion ? depth_word(GpsDof::class_depth(F.T.shutter[s], zo, dz)) : depth_close;
+	int x, y;
+	float z_s;
+	if (!F.splat(s, q0, base, g, mot, zo, dz, ext, conic, opacity, x, y, z_s)) return false;
+	const uint64_t depth = F.motion ? depth_word(z_s) : depth_close;
 	rec.s = s; rec.x = x; rec.y = y; rec.pass = pass; rec.word = depth | color;
 	return true;
 }
@@ -461,7 +478,7 @@ void schedule_per_lane(const WFrame& F, const std::vector<WLane>& lanes, std::ve
 // patch 0009: the kernel's compacted schedule, lane by lane in lock step
 template<int BITS>
 void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vector<SplatRec>& out, long long& rounds,
-	long long& rounds_b1, int& fail_queue) {
+	long long& rounds_b1, int& fail_queue, int& fail_recompute) {
 	constexpr int B = GPSDOF_COMPACT_BATCH;
 	constexpr bool PACK = BITS <= 16;
 	const int N = F.R * F.R;
@@ -572,6 +589,9 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 					op = GpsDof::stage_float(st[ST::OPACITY]);
 					color = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
 				}
+				// [patch 0010] the consumer's class test with the transported q0 and the staged constants
+				// reproduces the source lane's (same helper, bit-identical arguments)
+				if (!F.hit(s, q0, g, mot, zo, dz)) ++fail_recompute;
 				SplatRec rec;
 				if (splat_body(F, s, q0, base, g, mot, zo, dz, ext, conic, op, depth_close, color, (p + slot) / F.K, rec)) {
 					rec.lane = src; rec.draw = p + slot;
@@ -589,7 +609,7 @@ int run_compaction() {
 	std::mt19937 rng(9009);
 	std::uniform_real_distribution<float> U(0.0f, 1.0f);
 	std::normal_distribution<float> G(0.0f, 1.0f);
-	int fail_multiset = 0, fail_queue = 0, fail_bits = 0, n_warps = 0;
+	int fail_multiset = 0, fail_queue = 0, fail_bits = 0, fail_recompute = 0, n_warps = 0;
 	long long n_splats = 0, n_draws = 0;
 	// [scenario][0: per-lane loop, 1: compacted B, 2: compacted B = 1, 3: lower bound = any hit]
 	long long rounds[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
@@ -668,14 +688,14 @@ int run_compaction() {
 			const float sx = 0.8f + 10.0f * U(rng), sy = 0.8f + 10.0f * U(rng), rho = -0.8f + 1.6f * U(rng);
 			const glm::vec3 cov(sx * sx, rho * sx * sy, sy * sy);
 			const float det = cov.x * cov.z - cov.y * cov.y;
-			L.c0 = std::sqrt(cov.x); L.c1 = cov.y / L.c0; L.c2 = std::sqrt(cov.z - L.c1 * L.c1);
+			// [patch 0010] the per-thread constants exactly as both kernels compute them (GpsDof helpers)
+			L.L = GpsDof::sample_factor(cov);
 			L.base = F.motion ? p_open : p_close;
-			L.motion = F.motion ? p_close - p_open : glm::vec2(0.0f);
-			L.dz = F.motion ? z_close - z_open : 0.0f;
+			L.motion = F.motion ? GpsDof::motion_segment(p_open, p_close) : glm::vec2(0.0f);
+			L.dz = F.motion ? GpsDof::sub_rn(z_close, z_open) : 0.0f;
 			L.z_open = z_open;
 			L.g = (!F.motion && F.dof) ? GpsDof::defocus_g(F.inv_zf, z_close, F.g_max) : 0.0f;
-			const float inv_det = 1.0f / det;
-			L.conic = glm::vec3(cov.z * inv_det, -cov.y * inv_det, cov.x * inv_det);
+			L.conic = GpsDof::splat_conic(cov, det);
 			L.ext = ext_of(cov);
 			L.opacity = 0.02f + 0.98f * U(rng);
 			L.color = (static_cast<uint64_t>(rng()) << 4 ^ static_cast<uint64_t>(rng())) & ((1ull << 36) - 1);
@@ -693,10 +713,10 @@ int run_compaction() {
 		long long r_lane = 0, r_c = 0, r_b1 = 0;
 		schedule_per_lane(F, lanes, a, r_lane);
 		const int BITS = F.R * F.R * GPSDOF_COMPACT_BATCH;
-		if (BITS == 4) schedule_compact<4>(F, lanes, b, r_c, r_b1, fail_queue);
-		else if (BITS == 8) schedule_compact<8>(F, lanes, b, r_c, r_b1, fail_queue);
-		else if (BITS == 16) schedule_compact<16>(F, lanes, b, r_c, r_b1, fail_queue);
-		else schedule_compact<32>(F, lanes, b, r_c, r_b1, fail_queue);
+		if (BITS == 4) schedule_compact<4>(F, lanes, b, r_c, r_b1, fail_queue, fail_recompute);
+		else if (BITS == 8) schedule_compact<8>(F, lanes, b, r_c, r_b1, fail_queue, fail_recompute);
+		else if (BITS == 16) schedule_compact<16>(F, lanes, b, r_c, r_b1, fail_queue, fail_recompute);
+		else schedule_compact<32>(F, lanes, b, r_c, r_b1, fail_queue, fail_recompute);
 		std::sort(a.begin(), a.end());
 		std::sort(b.begin(), b.end());
 		if (!(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()))) ++fail_multiset;
@@ -720,6 +740,7 @@ int run_compaction() {
 	std::printf("(i) compacted queue: hits lost / duplicated / scan errors: %d\n", fail_queue);
 	std::printf("(j) warps whose compacted splat multiset (lane, draw, class, pixel, pass, depth|colour) differs from "
 		"patch 0008's per-lane loop: %d / %d (%lld splats, %lld draws per lane in total)\n", fail_multiset, n_warps, n_splats, n_draws);
+	std::printf("(k) consumer-side class test (transported q0, staged constants) != source lane's hit: %d\n", fail_recompute);
 	const char* names[2] = { "mixed lanes (runs of 1-6 lanes per Gaussian, culled lanes, partial warps)",
 		"one defocused Gaussian per warp" };
 	for (int sc = 0; sc < 2; ++sc) {
@@ -728,7 +749,7 @@ int run_compaction() {
 			"lower bound (any hit) %.3f\n", names[sc], rounds[sc][0] / d, GPSDOF_COMPACT_BATCH, rounds[sc][1] / d,
 			rounds[sc][2] / d, rounds[sc][3] / d);
 	}
-	const bool ok = fail_bits == 0 && fail_queue == 0 && fail_multiset == 0;
+	const bool ok = fail_bits == 0 && fail_queue == 0 && fail_multiset == 0 && fail_recompute == 0;
 	std::printf("compaction %s\n", ok ? "PASS" : "FAIL");
 	return ok ? 0 : 1;
 }

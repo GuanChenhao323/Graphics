@@ -107,6 +107,7 @@ them; QN3 overestimates P(k ≥ 1) for λ ≲ 0.5).
 | **0008** `gaussian_point_splatting.cu` | v1 device functions and kernels restored to the 0006 code; interleaved path in separate `loadAndTransformGaussianInterleaved`, `splatGaussianPointInterleaved<R, MOTION, DOF>`, `preprocessGaussiansKernel<true>`, `splatGaussianPointsKernelInterleaved<R, MOTION>`; host dispatch; `__constant__ InterleaveSamples c_interleaveSamples` (one `cudaMemcpyToSymbolAsync` per frame); class-test-first loop |
 | **0008** `dof/camera_effects.cuh` | `lens[16]` / `shutter[16]` out of `CameraEffectsParams` into `InterleaveSamples`; default R = 2; `frame_sampler`, `run_seed`, `frame_index`; `make_samples(settings, frame_seed, frame_index, params, table)`; `run_offsets`; `class_point`, `floor_low_bits`, `class_of_pow2` |
 | **0008** `parse_args.cuh`, `core/menu.cpp`, `main.cu`, `dof/headless_main.cu` | `--frame-sampler`, `--sampler-seed`; sampler combo; viewer start-up seed; job `frame_sampler`, report `frame_sampler` / `frame_index` / `run_seed` / `run_offsets` |
+| **0010** `dof/camera_effects.cuh`, `gaussian_point_splatting.cu` | explicitly rounded helper set (`fma_rn` … `class_splat`, `depth_quantize`, `open_state`) used by every interleaved schedule; `interleavedNormalPair` (a pinned copy of the pcg2d / Box–Muller glue for the interleaved kernels; `Random::*` itself untouched) |
 
 Untouched: point sampling code path itself (`Random::*`), work distribution
 (`core/random/workload/*`), culling (`core/rendering/occlusion/*`; only the decision
@@ -478,3 +479,147 @@ This rests on four assumptions:
 
    Also rebuild with `GPSDOF_COMPACT_BATCH 1` (`camera_effects.cuh`) as a second A/B point. The host
    model predicts 1.23 instead of 1.10 rounds per draw, with 2 fewer shuffles per round.
+
+## Patch 0010 (FMA determinism of the interleaved splat)
+
+Motivation (`results/perf0009/README.md` Sec. 2, `docs/experiments_record.md` P9): with 0009, compaction
+on vs off gave 11 of 18 E1 PFMs that differ in a handful of pixels (< 0.0001 %, max |Δ| 0.06). Both
+modes are deterministic, and `-fmad=false` makes all 18 byte-identical, so the cause is floating-point
+contraction, not the schedule logic. `-fmad=false` costs ≈ 5 % everywhere (pinhole included), so 0010
+pins the arithmetic of the interleaved path instead.
+
+### Where contraction can differ between the two kernels
+
+GPS builds with `-use_fast_math` (`-fmad=true`). Two compilers may turn `a * b + c` into one FFMA:
+
+1. **nvcc (NVVM)** fuses an `fmul` into a dependent `fadd` / `fsub` when both are in one basic block. Which
+   product is fused when both operands of the add are products depends on use counts.
+2. **ptxas** may fuse any PTX `mul.f32` / `add.f32` pair that has no rounding modifier (PTX ISA: "mul/add
+   sequences with no rounding modifiers may be optimized to use fused-multiply-add"). Such pairs are
+   left over where nvcc saw the product and the add in different blocks. Whether ptxas then fuses them
+   depends on its scheduling, if-conversion and register allocation.
+
+The two schedules put the same expressions into different surroundings:
+- different block structure: Phase A under `if (valid)`, two `draw` calls per batch, a round loop
+  with shuffles;
+- different operand origins: shared-memory loads and shuffles in the compacted kernel, registers and
+  loop-invariant values in the per-lane loop.
+
+So a product can be rounded once in one kernel and twice in the other. A sample within one ulp of
+a pixel boundary, a class boundary or the 1/255 threshold then lands differently. That is exactly
+the "few pixels per image" signature.
+
+### The pinned expressions
+
+`camera_effects.cuh` gains `GpsDof::fma_rn / mul_rn / add_rn / sub_rn / sqrt_rn`:
+- on the device these are `__fmaf_rn / __fmul_rn / __fadd_rn / __fsub_rn / __fsqrt_rn`, i.e. PTX
+  `fma.rn / mul.rn / add.rn / sub.rn / sqrt.rn`. An op with an explicit rounding modifier is never
+  contracted, split or reassociated, by nvcc or by ptxas;
+- on the host they are `std::fma` and plain float ops (the test is built with `-ffp-contract=off`).
+
+Every multiply-add that a splat depends on is written with them, in a helper that both schedules call:
+
+| value | helper (`GpsDof::`) | spelled as | computed by |
+|---|---|---|---|
+| L = chol(Σ): c0, c1, c2 | `sample_factor` | c0 = sqrt_rn(Σxx); c1 = Σxy / c0; c2 = sqrt_rn(fma(−c1, c1, Σyy)) | every lane, per thread |
+| q0 = base + L·xy | `sample_point` | x = fma(c0, u, b.x); y = fma(c2, v, fma(c1, u, b.y)) | producer (Phase A / per-lane loop); the consumer gets the bits by shuffle |
+| per-class q_s, mean μ_s | `class_point` (`class_hit`, `class_splat`) | b + t·motion: fma per axis; + lens_px·g: fma per axis; g(z_s) = clamp(sub_rn(1/z_f, 1/z_s)) | q_s: producer (class test) and consumer (recomputed); μ_s: consumer / accept loop |
+| shutter interpolation of depth | `class_depth` | z_open + t·dz = fma(t, dz, z_open) | inside `class_point` (MOTION && DOF) and for the depth word |
+| motion, dz | `motion_segment`, `sub_rn` | p_close − p_open, z_close − z_open | every lane, staged under compaction |
+| class bounds | `class_tile_bounds` | tile_bounds(sub_rn(μ, ext), add_rn(μ, ext)) | consumer / accept loop |
+| δ | `pixel_delta` | sub_rn(μ_s, x), sub_rn(μ_s, y) | consumer / accept loop |
+| Mahalanobis weight | `gaussian_weight` | q = fma(cx·dx, dx, (cz·dy)·dy); σ = fma(−0.5, q, −(cy·dx)·dy); exp: `__expf` | consumer / accept loop |
+| α and the 1/255 test | `splat_accept` | mul_rn(opacity, weight) < 1/255 → reject | consumer / accept loop |
+| depth quantisation | `depth_quantize` | (sub_rn(\|z\|, near) / sub_rn(far, near)) clamped to [0, 1], mul_rn by DEPTH_MAX, & DEPTH_MAX | per class (MOTION, consumer) or per thread (staged word) |
+| conic, extent | `splat_conic`, `splat_extent` | mul_rn(Σ·, 1/det); ceil(mul_rn(3, sqrt_rn(Σ··))) | every lane, staged under compaction |
+| xy (pcg2d → Box–Muller) | `interleavedNormalPair` (.cu) | u1, u2 = mul_rn(float(seed), 2⁻³²); 1 − u1 = fma(−float(seed.x), 2⁻³², 1); dilog's y + s·log s = fma; R, θ, R·cos, R·sin with mul_rn | producer only |
+| shutter-close pixel | `ndc_to_pixel` | mul_rn(fma(ndc, 0.5, 0.5), W) | interleaved transform |
+| shutter-open state | `open_state` | d = fma(−fma(n_o, 0.5, 0.5), W, p_close); dz = sub_rn(z_close, w_o); clamp (motion_max > 0): \|d\| = sqrt_rn(fma(dx, dx, dy·dy)), p_open = fma(−d, k, p_close), z_open = fma(−dz, k, z_close); otherwise sub_rn | interleaved transform |
+| union box | `interleaved_union_box` | sub_rn / add_rn / fma as above | interleaved transform (culling only) |
+
+The fused / unfused choices follow what nvcc does with the patch-0008 source where that is
+unambiguous (an add with one product operand fuses it, as LLVM's DAG combiner does), so the
+instruction count per splat is unchanged. The image should move only by ulp-level pixel changes
+relative to 0009: the pinned order can differ from what 0009's compiler picked in one of its two
+kernels.
+
+Not pinned, and why that is safe:
+- **Divisions and reciprocals** (c1, 1/det, 1/z, 1/z_f, g_max, the depth quotient, n = clip / w). Under
+  `-prec-div=false` they are MUFU-based sequences, approximate but deterministic, and never
+  contracted. Every consumer of a quotient is an explicitly rounded op, min / max, a compare or a
+  ceil, so there is no add for ptxas to fuse a quotient's internal multiply into.
+- **The other MUFU ops** (`__expf`, `__logf`, `__sincosf`): fixed functions of their input.
+- **dilog / inv_dilog**: GPS's explicit `fmaf` chains (= `fma.rn`), except the one `y += s log s`,
+  which `interleavedDilog` pins.
+- **The upstream part of `loadAndTransformGaussianInterleaved`** (`transformPoint4x3`, the projection
+  `vp · x`, `computeCov2D`, `det`, the 0.3·ss² dilation). This is GPS code shared with the pinhole
+  transform, and copying it would fork the pinhole numerics. It is straight-line code that runs
+  first in both kernels, before any schedule-specific code, and each sum of products is fused by
+  nvcc inside its own block. Its outputs enter only explicitly rounded ops, ceil / sqrt, or
+  compares. If the server still finds a mismatch, the next step is a pinned copy of this prologue,
+  or a `__noinline__` interleaved transform so that both kernels call one compiled body.
+
+### Why the result no longer depends on the schedule
+
+1. Each pinned op is one IEEE operation with round-to-nearest on fixed operands. Its result is a
+   function of its operand bits only, in every kernel, block and instruction order.
+2. The consumer's operands are bit copies of the producer's:
+   - q0 is moved by `__shfl_sync` (32-bit moves);
+   - the per-thread constants are staged as raw 32-bit words (`stage_word` / `stage_float`) after
+     being computed by the same helpers (`sample_factor`, `motion_segment`, `defocus_g`,
+     `splat_conic`, `splat_extent`, `depth_quantize`) as in the per-lane kernel;
+   - the class table is the same `__constant__` array.
+3. The per-lane loop, R = 1 and the compacted consumer run the same helper sequence:
+   - class test: `class_hit`;
+   - splat body: `class_splat` = class_point(q0) → floor → class_point(base) → class_tile_bounds →
+     splat_accept → class_depth;
+   - depth word: `depth_quantize`.
+
+   So the consumer's q_s equals the producer's class-test q_s bit for bit. Host check (k) tests
+   this for every consumed hit. Every (pixel, pass, depth | colour) word also equals the per-lane
+   loop's.
+4. The image is a function of the multiset of written words only:
+   - `atomicMin` on 64-bit integers is commutative and associative;
+   - `atomicAddColor` is an integer CAS accumulation, and integer addition is order independent;
+   - the read test `imageBuffer[index] <= depth_bits` only skips atomics that could not change the minimum.
+
+   The order in which the compacted schedule issues the writes therefore cannot change the PFM.
+
+The pinhole / moment code is untouched: `loadAndTransformGaussian`, `splatGaussianPoint`,
+`splatGaussianPointsKernel`, `preprocessGaussiansKernel<false>`, `blur_footprint` and `coc_radius`
+stay byte-identical to GPS / 0006. Only `loadAndTransformGaussianInterleaved`,
+`splatGaussianPointInterleaved{,Compact}` and the GpsDof helpers changed.
+
+Host emulation (`tests/cpp/test_camera_effects.cpp compaction`): the lanes' constants come from the
+same helpers (`sample_factor`, `splat_conic`, `splat_extent`, `motion_segment`, `depth_quantize`),
+and both schedules call `class_hit` / `class_splat`. (j) still reports 0 differing warps out of 4000,
+and the new (k) reports 0 consumer-side class tests that disagree with the source lane.
+
+### Expected cost
+
+The helpers emit the same FFMA / FMUL / FADD count as the fused forms nvcc chose for 0008 / 0009:
+- `gaussian_weight`: 4 FMUL + 2 FFMA;
+- q0: 3 FFMA;
+- class_point: 2–4 FFMA.
+
+The only extras are an IEEE `sqrt_rn` instead of `sqrtf` in the clamped-motion branch of the
+transform (once per thread, clamped jobs only), and ptxas losing the freedom to fuse a few cross-block
+pairs. Expected frame-time change: **≤ 1 %** (criterion ≤ 2 %, daily §18), versus ≈ 5 % for
+`-fmad=false`. Registers: unchanged within ±2 (the values are the same; only their rounding is fixed).
+
+### What the server agent should measure
+
+1. **Bit identity**: the 18 E1 jobs of `results/perf0009/README.md` Sec. 2 (4 frames) with
+   `"interleave_compaction": true` and `false`, on the same 0010 binary, checked with
+   `bench_compaction.py pfm`. Expect 18 / 18 byte-identical. Also run the four nc jobs
+   (`dof16nc`, `mbcam48nc`; R = 2 and R = 4), because the unclamped path exercises large g and
+   off-screen candidates.
+2. **Frame time** (`bench_compaction.py time`, 64 frames, warm-up 8, 3 repetitions, alternated):
+   - 0010 vs 0009, compaction on, for pinhole, R = 2 {dof16, mbcam48, mbobj32} and R = 4 {dof16, mbcam48};
+   - criterion ≤ 2 % per job; pinhole and moment must be unchanged (same code).
+3. **Pinhole / moment unchanged**: 0010 vs 0009 PFMs of the pinhole and moment jobs should be
+   byte-identical (their device code did not change).
+4. `cuobjdump --dump-resource-usage`: REG / SHARED / LOCAL of the eight interleaved splat instances
+   and `preprocessGaussiansKernel<true>` vs 0009 (expect ±2 registers, LOCAL 0).
+5. Interleaved PFMs 0010 vs 0009 (compaction off) should differ only in isolated pixels (ulp-level
+   changes of the fusion order). Report the count. Any structured difference would be a bug.

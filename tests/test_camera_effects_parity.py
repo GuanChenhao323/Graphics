@@ -131,7 +131,8 @@ def spec_shifted_mean(mu, depth, z_f, f_px_xy, a):
 def build(gps_src, cxx):
     glm = os.path.join(gps_src, "..", "packages", "glm")
     exe = os.path.join(tempfile.mkdtemp(), "tce")
-    cmd = [cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", f"-I{gps_src}", f"-I{glm}",
+    # -ffp-contract=off: GpsDof::mul_rn / add_rn / sub_rn are plain float ops on the host (patch 0010)
+    cmd = [cxx, "-std=c++17", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", f"-I{gps_src}", f"-I{glm}",
            os.path.join(ROOT, "tests", "cpp", "test_camera_effects.cpp"), "-o", exe]
     subprocess.run(cmd, check=True)
     return exe

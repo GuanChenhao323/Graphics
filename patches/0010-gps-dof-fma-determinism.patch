@@ -1,0 +1,689 @@
+From 83ad8221346728347a89befe04c805e29b6669ed Mon Sep 17 00:00:00 2001
+From: GuanChenhao323 <chengu323@gmail.com>
+Date: Tue, 27 Oct 2026 06:18:25 -0700
+Subject: [PATCH 10/10] gps-dof: fma determinism
+
+Interleaved splat arithmetic written with explicitly rounded intrinsics
+(__fmaf_rn / __fmul_rn / __fadd_rn / __fsub_rn / __fsqrt_rn via
+GpsDof::fma_rn ... sqrt_rn), so that neither nvcc nor ptxas can contract
+it differently in the per-lane (COMPACT = false) and the warp-compacted
+(COMPACT = true) kernels. Patch 0009's compaction on / off PFMs differed in
+a few pixels (max 0.06) for exactly that reason (-fmad=false made them
+identical at ~5 % global cost).
+
+Pinned and shared by both schedules (one helper set in camera_effects.cuh):
+L = chol(Sigma) (sample_factor), q0 = base + L xy (sample_point), the class
+test (class_hit), the splat body (class_splat: q_s, mu_s, class tile
+bounds, delta, Mahalanobis weight, alpha and the 1/255 test, class depth),
+the depth quantisation (depth_quantize), conic / extent, motion and dz, the
+shutter-open state and shutter-close pixel of the interleaved transform
+(open_state, ndc_to_pixel), the union box, and the pcg2d / Box-Muller glue
+of the interleaved draws (interleavedNormalPair). The consumer recomputes
+q_s / mu_s with the same helpers from bit copies of the producer's values.
+
+Pinhole / moment code (loadAndTransformGaussian, splatGaussianPoint,
+splatGaussianPointsKernel, preprocessGaussiansKernel<false>,
+blur_footprint, coc_radius) unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01G9jU7Lhnd9QRtAsHemza1Q
+---
+ .../passes/gaussian_point_splatting.cu        | 219 ++++++++--------
+ src/dof/camera_effects.cuh                    | 245 +++++++++++++++++-
+ 2 files changed, 339 insertions(+), 125 deletions(-)
+
+diff --git a/src/core/rendering/passes/gaussian_point_splatting.cu b/src/core/rendering/passes/gaussian_point_splatting.cu
+index 4c15682..0e1b8e1 100644
+--- a/src/core/rendering/passes/gaussian_point_splatting.cu
++++ b/src/core/rendering/passes/gaussian_point_splatting.cu
+@@ -149,8 +149,9 @@ __device__ __forceinline__ bool loadAndTransformGaussianInterleaved(
+ 		return false;
+ 	}
+ 
+-	pixel_mean = (glm::vec2(proj_mean.x, proj_mean.y) * 0.5f + glm::vec2(0.5f))
+-		* glm::vec2(up_width, up_height);
++	// [gps-dof 0010] pinned (GpsDof::ndc_to_pixel): the shutter-close position feeds the splat's
++	// subtractions (motion) in another basic block, where ptxas could otherwise fuse this product
++	pixel_mean = GpsDof::ndc_to_pixel(proj_mean.x, proj_mean.y, up_width, up_height);
+ 	p_open = pixel_mean;
+ 	depth_open = -view_z;
+ 
+@@ -161,23 +162,12 @@ __device__ __forceinline__ bool loadAndTransformGaussianInterleaved(
+ 		const glm::mat4& vp_open = camFx.camera_motion_enabled ? camFx.vp_open : vpMatrix;
+ 		const glm::vec4 c = vp_open * glm::vec4(mean_open, 1.0f);
+ 		if (c.w > 1e-6f) { // GL perspective: clip w = positive view depth
+-			const glm::vec2 po = (glm::vec2(c.x, c.y) / c.w * 0.5f + glm::vec2(0.5f)) * glm::vec2(up_width, up_height);
+-			glm::vec2 d = pixel_mean - po;
+-			float dz = -view_z - c.w;
+-			if (camFx.motion_max > 0.0f) { // same clamp as v1, applied to the 3D segment
+-				const float len = sqrtf(d.x * d.x + d.y * d.y);
+-				if (len > camFx.motion_max) {
+-					const float k = camFx.motion_max / len;
+-					d *= k;
+-					dz *= k;
+-				}
+-			}
+-			p_open = pixel_mean - d;
+-			depth_open = fmaxf(-view_z - dz, 0.2f); // same near limit as the shutter-close test
++			// [gps-dof 0010] p_open / depth_open with explicit roundings; motion_max <= 0: no clamp, otherwise
++			// v1's clamp applied to the 3D segment
++			GpsDof::open_state(c, pixel_mean, -view_z, camFx.motion_max, up_width, up_height, p_open, depth_open);
+ 		}
+ 	}
+-	const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
+-		ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++	const glm::vec2 ext = GpsDof::splat_extent(cov2d, GAUSSIAN_TRUNCATION_STD);
+ 	glm::vec2 lo, hi;
+ 	GpsDof::interleaved_union_box(camFx, p_open, pixel_mean, depth_open, -view_z, ext, lo, hi);
+ 	return GpsDof::tile_bounds(lo, hi, up_width, up_height, p_min_bounds, p_max_bounds);
+@@ -271,10 +261,49 @@ __device__ __forceinline__ void splatGaussianPoint(
+ // read it. Per-class values are constant-bank operands, never per-thread registers.
+ __constant__ InterleaveSamples c_interleaveSamples;
+ 
++// [gps-dof 0010] The standard-normal pair of Random::pcg2d + Random::correctedBoxMuller /
++// Random::boxMuller, for the interleaved kernels only, with the products and sums of the GPS code
++// written as explicitly rounded intrinsics (docs/gps_notes.md, "Patch 0010"). GPS's upstream code
++// leaves u1 = seed.x 2^-32 and 1 - u1 to the compiler, which fuses them where they meet; here the
++// fused form is spelled out, so the draw is the same function of the seed in every interleaved kernel.
++// dilog / inv_dilog are GPS's fmaf polynomials, except dilog's final y += s log(s), pinned as an fma.
++__device__ __forceinline__ float interleavedDilog(const float x) {
++	float y = -6.09201442e-01f;
++	y = fmaf(y, x, 1.79126616e+00f);
++	y = fmaf(y, x, -2.14953223e+00f);
++	y = fmaf(y, x, 1.26304372e+00f);
++	y = fmaf(y, x, -4.59069895e-01f);
++	y = fmaf(y, x, -1.87417414e-01f);
++	y = fmaf(y, x, 1.99603130e+00f);
++	y = fmaf(y, x, 5.99669467e-05f);
++	const float s = __fsub_rn(1.0f, x);
++	if (s > 0.0f) y = __fmaf_rn(s, __logf(fmaxf(s, 1e-37f)), y);
++	return y;
++}
++
++__device__ __forceinline__ float2 interleavedNormalPair(uint2& seed, const float opacity, const bool unbiased) {
++	seed = Random::pcg2d_uint(seed);
++	const float sx = static_cast<float>(seed.x);
++	const float u2 = __fmul_rn(static_cast<float>(seed.y), RECIPROCAL_2e32);
++	float a;
++	if (unbiased) {
++		const float one_minus_u1 = __fmaf_rn(-sx, RECIPROCAL_2e32, 1.0f); // 1 - u1
++		a = __fmul_rn(1.0f / fmaxf(opacity, 1.e-37f), Random::inv_dilog(__fmul_rn(one_minus_u1, interleavedDilog(opacity))));
++	}
++	else {
++		a = __fmul_rn(sx, RECIPROCAL_2e32); // u1
++	}
++	a = fminf(fmaxf(a, 1.e-37f), 1.0f);
++	const float R = __fsqrt_rn(fmaxf(__fmul_rn(-2.0f, __logf(a)), 0.0f));
++	float s, c;
++	__sincosf(__fmul_rn(2.0f * CUDART_PI_F, u2), &s, &c);
++	return make_float2(__fmul_rn(R, c), __fmul_rn(R, s));
++}
++
+ // Every standard-normal pair xy drawn by GPS is tried against all R^2 classes, cheapest test
+ // first:
+ //   q0  = base + L xy                         once per xy (base = p_close, or p_open under motion)
+-//   q_s = floor(q0 + off_s)                   per class: 2 fmaf (4 under motion), only mod R needed:
++//   q_s = floor(q0 + off_s)                   per class: 2 fma (4 under motion), only mod R needed:
+ //   accept s iff class_of(q_s) == s           2 FADD.RM (floor_low_bits) + LOP3/ISETP, bit mask
+ // and only for the accepted classes (1.0007 per xy on average) the per-class mean mu_s, the
+ // tile-aligned 3-sigma bounds of the pinhole Gaussian at mu_s, delta, gaussian_value, the
+@@ -282,9 +311,13 @@ __constant__ InterleaveSamples c_interleaveSamples;
+ // under motion, with g = g(z_s)) comes from the __constant__ table on the fly; see
+ // GpsDof::class_point. Inside class s this is exactly GPS's pinhole splat of the Gaussian
+ // with mean mu_s, i.e. the shared-sample estimator for lens sample a_s / shutter time t_s.
++// [gps-dof 0010] The arithmetic is GpsDof's explicitly rounded helper set (sample_factor,
++// sample_point, class_hit, class_splat, depth_quantize, splat_conic / splat_extent,
++// motion_segment), shared with the warp-compacted kernel below, so both schedules compute every
++// value with the same roundings.
+ //
+ // Register budget (docs/gps_notes.md): the class-test loop keeps q0 (2), the mask (1) and
+-// g (1) live; the per-class products are inside fmaf (not hoistable), lens_px / t are
++// g (1) live; the per-class products are inside fma (not hoistable), lens_px / t are
+ // constant-bank operands. The accept loop indexes the table with the dynamic class s, so the
+ // R^2 per-class means / bounds cannot be hoisted out of the sample loop (patch 0007's LICM
+ // of those values was what took the kernel to 152 registers). MOTION && DOF && R == 4 does
+@@ -316,36 +349,22 @@ __device__ __forceinline__ void splatGaussianPointInterleaved(
+ 	constexpr int N = R * R;
+ 	constexpr int CLASS_TEST_UNROLL = (MOTION && DOF && R == 4) ? 1 : N;
+ 
+-	const glm::vec3 conic = CudaMath::conic(glm::vec3{ cov2d.x, cov2d.y, cov2d.z }, 1.0f / det);
+-	const float c0 = __fsqrt_rn(cov2d.x);
+-	const float c1 = cov2d.y / c0;
+-	const float c2 = __fsqrt_rn(cov2d.z - c1 * c1);
++	const glm::vec3 conic = GpsDof::splat_conic(cov2d, det);
++	const GpsDof::SampleFactor L = GpsDof::sample_factor(cov2d);
+ 	// identical to compute2DGaussianBounds3DGS's extent, so per-class bounds = pinhole bounds at mu_s
+-	const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
+-		ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++	const glm::vec2 ext = GpsDof::splat_extent(cov2d, GAUSSIAN_TRUNCATION_STD);
+ 
+ 	const float g_max = GpsDof::defocus_g_max(camFx);
+ 	const float inv_zf = 1.0f / camFx.focus_distance;
+ 	const glm::vec2 base = MOTION ? p_open : p_close;
+-	const glm::vec2 motion = MOTION ? p_close - p_open : glm::vec2(0.0f);
+-	const float dz = MOTION ? depth_close - depth_open : 0.0f;
++	const glm::vec2 motion = MOTION ? GpsDof::motion_segment(p_open, p_close) : glm::vec2(0.0f);
++	const float dz = MOTION ? GpsDof::sub_rn(depth_close, depth_open) : 0.0f;
+ 	// without motion all classes share the depth and the defocus factor of the Gaussian
+ 	const float g = (!MOTION && DOF) ? GpsDof::defocus_g(inv_zf, depth_close, g_max) : 0.0f;
+-	const uint64_t depth_bits_close = CudaMath::convert_view_depth(depth_close, near_plane, far_plane) << DEPTH_SHIFT;
++	const uint64_t depth_bits_close = GpsDof::depth_quantize(depth_close, near_plane, far_plane, DEPTH_MAX) << DEPTH_SHIFT;
+ 
+-	// point b moved by the offset of class s (s may be a run-time value: table lookups)
+-	auto class_point = [&](const int s, const glm::vec2& b) {
+-		return GpsDof::class_point<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
+-			c_interleaveSamples.shutter[s], b, g, motion, depth_open, dz, inv_zf, g_max);
+-	};
+-
+-	// GPS's per-sample tests and the depth-tested write, for the pinhole Gaussian with mean m
+-	auto splat_at = [&](const glm::vec2& m, const glm::ivec2& bmin, const glm::ivec2& bmax,
+-		const uint64_t depth_bits, const int x, const int y, const int pass) {
+-		if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return;
+-		const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+-		const float alpha = opacity * CudaMath::gaussian_value(conic, delta);
+-		if (alpha < GPSDOF_ALPHA_CUTOFF) return; // pinhole cutoff: no scaling when interleaved
++	// GPS's depth-tested write
++	auto write = [&](const uint64_t depth_bits, const int x, const int y, const int pass) {
+ 		const int index = posToMemory(x, y, pass, numPasses, up_width, up_height);
+ 		if (imageBuffer[index] <= depth_bits) return;
+ 		if (use_unbiased_2d_splatting) {
+@@ -362,57 +381,51 @@ __device__ __forceinline__ void splatGaussianPointInterleaved(
+ 	glm::ivec2 bmin0(0), bmax0(0);
+ 	uint64_t depth_bits0 = depth_bits_close;
+ 	if constexpr (N == 1) {
+-		m0 = class_point(0, base);
+-		if (!GpsDof::tile_bounds(m0 - ext, m0 + ext, up_width, up_height, bmin0, bmax0)) return;
++		m0 = GpsDof::class_point<MOTION, DOF>(c_interleaveSamples.lens_px_x[0], c_interleaveSamples.lens_px_y[0],
++			c_interleaveSamples.shutter[0], base, g, motion, depth_open, dz, inv_zf, g_max);
++		if (!GpsDof::class_tile_bounds(m0, ext, up_width, up_height, bmin0, bmax0)) return;
+ 		if constexpr (MOTION)
+-			depth_bits0 = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[0], depth_open, dz),
+-				near_plane, far_plane) << DEPTH_SHIFT;
++			depth_bits0 = GpsDof::depth_quantize(GpsDof::class_depth(c_interleaveSamples.shutter[0], depth_open, dz),
++				near_plane, far_plane, DEPTH_MAX) << DEPTH_SHIFT;
+ 	}
+ 
+ 	for (uint32_t pt = 0; pt < num_points; ++pt) {
+ 		for (int p = 0; p < numPasses * K; ++p) {
+-			float2 u = Random::pcg2d(seed);
+-			float2 xy;
+-			if (use_unbiased_2d_splatting) {
+-				xy = Random::correctedBoxMuller(u.x, u.y, opacity);
+-			}
+-			else {
+-				xy = Random::boxMuller(u.x, u.y);
+-			}
++			const float2 xy = interleavedNormalPair(seed, opacity, use_unbiased_2d_splatting);
+ 			const int pass = p / K;
+ 
+ 			if constexpr (N == 1) {
+-				const glm::vec2 q = glm::floor(glm::vec2(m0.x + c0 * xy.x, m0.y + c1 * xy.x + c2 * xy.y));
+-				splat_at(m0, bmin0, bmax0, depth_bits0, static_cast<int>(q.x), static_cast<int>(q.y), pass);
++				const glm::vec2 q = GpsDof::sample_point(m0, L, xy.x, xy.y);
++				const int x = GpsDof::floor_to_int(q.x);
++				const int y = GpsDof::floor_to_int(q.y);
++				if (GpsDof::splat_accept(m0, bmin0, bmax0, x, y, conic, opacity)) write(depth_bits0, x, y, pass);
+ 			}
+ 			else {
+ 				// pinhole sample position of the class base, computed once per xy
+-				const glm::vec2 q0(base.x + c0 * xy.x, base.y + c1 * xy.x + c2 * xy.y);
++				const glm::vec2 q0 = GpsDof::sample_point(base, L, xy.x, xy.y);
+ 
+ 				// (1) class test only: which classes s have floor(q0 + off_s) in class s?
+ 				uint32_t accepted = 0u;
+ #pragma unroll (CLASS_TEST_UNROLL)
+ 				for (int s = 0; s < N; ++s) {
+-					const glm::vec2 q = class_point(s, q0);
+-					const int cls = GpsDof::class_of_pow2<R>(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y));
+-					accepted |= (cls == s ? 1u : 0u) << s;
++					const bool hit = GpsDof::class_hit<R, MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++						c_interleaveSamples.shutter[s], s, q0, g, motion, depth_open, dz, inv_zf, g_max);
++					accepted |= (hit ? 1u : 0u) << s;
+ 				}
+ 
+ 				// (2) the full pinhole splat, only for the accepted classes (~1 per xy)
+ 				while (accepted != 0u) {
+ 					const int s = __ffs(accepted) - 1;
+ 					accepted &= accepted - 1u;
+-					const glm::vec2 q = class_point(s, q0); // bit-identical to the class test
+-					const int x = GpsDof::floor_to_int(q.x);
+-					const int y = GpsDof::floor_to_int(q.y);
+-					const glm::vec2 m = class_point(s, base);
+-					glm::ivec2 bmin, bmax;
+-					if (!GpsDof::tile_bounds(m - ext, m + ext, up_width, up_height, bmin, bmax)) continue;
++					int x, y;
++					float z_s;
++					if (!GpsDof::class_splat<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++						c_interleaveSamples.shutter[s], q0, base, g, motion, depth_open, dz, inv_zf, g_max,
++						ext, conic, opacity, up_width, up_height, x, y, z_s)) continue;
+ 					uint64_t depth_bits = depth_bits_close;
+ 					if constexpr (MOTION)
+-						depth_bits = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[s], depth_open, dz),
+-							near_plane, far_plane) << DEPTH_SHIFT;
+-					splat_at(m, bmin, bmax, depth_bits, x, y, pass);
++						depth_bits = GpsDof::depth_quantize(z_s, near_plane, far_plane, DEPTH_MAX) << DEPTH_SHIFT;
++					write(depth_bits, x, y, pass);
+ 				}
+ 			}
+ 		}
+@@ -430,6 +443,11 @@ __device__ __forceinline__ void splatGaussianPointInterleaved(
+ //                        r + l for its source lane (5-probe search over the scan), fetching q0 of the
+ //                        source's draw by __shfl_sync and the source Gaussian's splat constants from
+ //                        the warp's row block of the shared staging array (written once per thread).
++// [gps-dof 0010] Phase A and the consumer's splat body call the same GpsDof helpers as the per-lane
++// loop above (interleavedNormalPair, sample_point, class_hit, class_splat, depth_quantize), with
++// bit-identical arguments (q0 shuffled, the constants staged as raw words), so the consumer's q_s
++// equals the producer's class-test q_s and every splat equals the per-lane loop's, independently of
++// how the compiler schedules either kernel.
+ // All 32 lanes execute every round except the last one; lanes without a Gaussian (idx >= numPoints,
+ // culled, failed transform) have an empty mask but still work as consumers. Must be called by all
+ // 32 lanes of the warp (no lane may have returned): every loop bound is warp-uniform (T = numPasses K,
+@@ -472,22 +490,19 @@ __device__ __forceinline__ void splatGaussianPointInterleavedCompact(
+ 	const int lane = static_cast<int>(threadIdx.x & 31u);
+ 
+ 	// Phase-A constants (registers), as in patch 0008
+-	const float c0 = __fsqrt_rn(cov2d.x);
+-	const float c1 = cov2d.y / c0;
+-	const float c2 = __fsqrt_rn(cov2d.z - c1 * c1);
++	const GpsDof::SampleFactor L = GpsDof::sample_factor(cov2d);
+ 	const float g_max = GpsDof::defocus_g_max(camFx);
+ 	const float inv_zf = 1.0f / camFx.focus_distance;
+ 	const glm::vec2 base = MOTION ? p_open : p_close;
+-	const glm::vec2 motion = MOTION ? p_close - p_open : glm::vec2(0.0f);
+-	const float dz = MOTION ? depth_close - depth_open : 0.0f;
++	const glm::vec2 motion = MOTION ? GpsDof::motion_segment(p_open, p_close) : glm::vec2(0.0f);
++	const float dz = MOTION ? GpsDof::sub_rn(depth_close, depth_open) : 0.0f;
+ 	const float g = (!MOTION && DOF) ? GpsDof::defocus_g(inv_zf, depth_close, g_max) : 0.0f;
+ 
+-	// splat-only constants: computed exactly as in patch 0008, staged once, dead in registers afterwards
++	// splat-only constants: computed exactly as in the per-lane kernel, staged once, dead in registers afterwards
+ 	if (valid) {
+ 		uint32_t* const st = s_stage + threadIdx.x * ST::STRIDE;
+-		const glm::vec3 conic = CudaMath::conic(glm::vec3{ cov2d.x, cov2d.y, cov2d.z }, 1.0f / det);
+-		const glm::vec2 ext(ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.x)),
+-			ceilf(GAUSSIAN_TRUNCATION_STD * __fsqrt_rn(cov2d.z)));
++		const glm::vec3 conic = GpsDof::splat_conic(cov2d, det);
++		const glm::vec2 ext = GpsDof::splat_extent(cov2d, GAUSSIAN_TRUNCATION_STD);
+ 		st[ST::BASE_X] = GpsDof::stage_word(base.x);
+ 		st[ST::BASE_Y] = GpsDof::stage_word(base.y);
+ 		if constexpr (MOTION) {
+@@ -498,7 +513,7 @@ __device__ __forceinline__ void splatGaussianPointInterleavedCompact(
+ 		}
+ 		else {
+ 			st[ST::G] = GpsDof::stage_word(g);
+-			const uint64_t depth_bits_close = CudaMath::convert_view_depth(depth_close, near_plane, far_plane) << DEPTH_SHIFT;
++			const uint64_t depth_bits_close = GpsDof::depth_quantize(depth_close, near_plane, far_plane, DEPTH_MAX) << DEPTH_SHIFT;
+ 			st[ST::DEPTH_HI] = static_cast<uint32_t>(depth_bits_close >> 32); // low 32 bits are zero (DEPTH_SHIFT >= 32)
+ 		}
+ 		st[ST::EXT_X] = GpsDof::stage_word(ext.x);
+@@ -513,30 +528,16 @@ __device__ __forceinline__ void splatGaussianPointInterleavedCompact(
+ 	__syncwarp(FULL); // staging visible to the warp; all lanes arrive (no lane has returned)
+ 	const uint32_t* const warp_stage = s_stage + (threadIdx.x & ~31u) * ST::STRIDE;
+ 
+-	// point b moved by the offset of class s for the Gaussian with parameters (g_, motion_, z_open_, dz_)
+-	auto class_point = [&](const int s, const glm::vec2& b, const float g_, const glm::vec2& motion_,
+-		const float z_open_, const float dz_) {
+-		return GpsDof::class_point<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
+-			c_interleaveSamples.shutter[s], b, g_, motion_, z_open_, dz_, inv_zf, g_max);
+-	};
+-
+-	// Phase A for one draw: the next xy of this thread's pcg2d stream, q0, class-test mask (patch 0008 code)
++	// Phase A for one draw: the next xy of this thread's pcg2d stream, q0, class-test mask (same helpers as patch 0008's loop)
+ 	auto draw = [&](uint32_t& accepted) {
+-		float2 u = Random::pcg2d(seed);
+-		float2 xy;
+-		if (use_unbiased_2d_splatting) {
+-			xy = Random::correctedBoxMuller(u.x, u.y, opacity);
+-		}
+-		else {
+-			xy = Random::boxMuller(u.x, u.y);
+-		}
+-		const glm::vec2 q0(base.x + c0 * xy.x, base.y + c1 * xy.x + c2 * xy.y);
++		const float2 xy = interleavedNormalPair(seed, opacity, use_unbiased_2d_splatting);
++		const glm::vec2 q0 = GpsDof::sample_point(base, L, xy.x, xy.y);
+ 		accepted = 0u;
+ #pragma unroll (CLASS_TEST_UNROLL)
+ 		for (int s = 0; s < N; ++s) {
+-			const glm::vec2 q = class_point(s, q0, g, motion, depth_open, dz);
+-			const int cls = GpsDof::class_of_pow2<R>(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y));
+-			accepted |= (cls == s ? 1u : 0u) << s;
++			const bool hit = GpsDof::class_hit<R, MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++				c_interleaveSamples.shutter[s], s, q0, g, motion, depth_open, dz, inv_zf, g_max);
++			accepted |= (hit ? 1u : 0u) << s;
+ 		}
+ 		return q0;
+ 	};
+@@ -610,25 +611,19 @@ __device__ __forceinline__ void splatGaussianPointInterleavedCompact(
+ 			else {
+ 				g_s = GpsDof::stage_float(st[ST::G]);
+ 			}
+-
+-			// the splat body of patch 0008's accept loop for (source draw, class s)
+-			const glm::vec2 q = class_point(s, q0, g_s, motion_s, z_open_s, dz_s); // bit-identical to the source's class test
+-			const int x = GpsDof::floor_to_int(q.x);
+-			const int y = GpsDof::floor_to_int(q.y);
+-			const glm::vec2 m = class_point(s, b, g_s, motion_s, z_open_s, dz_s);
+ 			const glm::vec2 ext(GpsDof::stage_float(st[ST::EXT_X]), GpsDof::stage_float(st[ST::EXT_Y]));
+-			glm::ivec2 bmin, bmax;
+-			if (!GpsDof::tile_bounds(m - ext, m + ext, up_width, up_height, bmin, bmax)) continue;
+-			if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) continue;
+ 			const glm::vec3 conic(GpsDof::stage_float(st[ST::CONIC_X]), GpsDof::stage_float(st[ST::CONIC_Y]),
+ 				GpsDof::stage_float(st[ST::CONIC_Z]));
+-			const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+-			const float alpha = GpsDof::stage_float(st[ST::OPACITY]) * CudaMath::gaussian_value(conic, delta);
+-			if (alpha < GPSDOF_ALPHA_CUTOFF) continue; // pinhole cutoff, as in splat_at
++
++			// the splat body of patch 0008's accept loop for (source draw, class s): same helper, same arguments
++			int x, y;
++			float z_s;
++			if (!GpsDof::class_splat<MOTION, DOF>(c_interleaveSamples.lens_px_x[s], c_interleaveSamples.lens_px_y[s],
++				c_interleaveSamples.shutter[s], q0, b, g_s, motion_s, z_open_s, dz_s, inv_zf, g_max,
++				ext, conic, GpsDof::stage_float(st[ST::OPACITY]), up_width, up_height, x, y, z_s)) continue;
+ 			uint64_t depth_bits;
+ 			if constexpr (MOTION)
+-				depth_bits = CudaMath::convert_view_depth(GpsDof::class_depth(c_interleaveSamples.shutter[s], z_open_s, dz_s),
+-					near_plane, far_plane) << DEPTH_SHIFT;
++				depth_bits = GpsDof::depth_quantize(z_s, near_plane, far_plane, DEPTH_MAX) << DEPTH_SHIFT;
+ 			else
+ 				depth_bits = static_cast<uint64_t>(st[ST::DEPTH_HI]) << 32;
+ 			const uint64_t color_s = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
+diff --git a/src/dof/camera_effects.cuh b/src/dof/camera_effects.cuh
+index 17d0faa..4641aac 100644
+--- a/src/dof/camera_effects.cuh
++++ b/src/dof/camera_effects.cuh
+@@ -45,6 +45,17 @@
+ // the shared-memory staging layout (CompactStage) live here so that
+ // tests/cpp/test_camera_effects.cpp (mode "compaction") runs the same index math on a
+ // host-emulated warp.
++//
++// Patch 0010 (docs/gps_notes.md, "Patch 0010"):
++//  * FMA determinism: every floating-point value of the interleaved splat (L, q0 = base + L xy,
++//    q_s, mu_s, the class bounds, delta, the Mahalanobis weight and alpha, the shutter
++//    interpolation of position and depth, the depth quantisation, the conic and extent, and the
++//    shutter-open state of the transform) is computed by the explicitly rounded helpers below
++//    (fma_rn / mul_rn / add_rn / sub_rn / sqrt_rn = __fmaf_rn / __fmul_rn / __fadd_rn / __fsub_rn /
++//    __fsqrt_rn on the device), which neither nvcc nor ptxas may contract or split. The per-lane
++//    loop, R = 1 and the warp-compacted consumer call the same helper sequence (class_hit,
++//    class_splat, depth_quantize), so compaction on / off is bit-identical whatever the schedule.
++//    The pinhole / moment code (blur_footprint, coc_radius, the v1 kernels) is not touched.
+ // ---------------------------------------------------------------------------
+ 
+ #if defined(__CUDACC__)
+@@ -440,6 +451,163 @@ namespace GpsDof {
+ 		alpha_cutoff = p.scale_alpha_cutoff ? GPSDOF_ALPHA_CUTOFF * alpha_scale : GPSDOF_ALPHA_CUTOFF;
+ 	}
+ 
++	// ---------------- [patch 0010] explicitly rounded float arithmetic ----------------
++	//
++	// GPS builds with -use_fast_math (-fmad=true): nvcc fuses a multiply and a dependent add into one
++	// FFMA where it sees both in one basic block, and ptxas may fuse any remaining mul.f32 / add.f32
++	// pair (PTX without a rounding modifier) wherever its own scheduling puts them together. The two
++	// interleaved schedules (patch 0008's per-lane loop and patch 0009's warp-compacted consumer that
++	// reads the source lane's constants from shared memory and q0 from a shuffle) give the compilers
++	// different code around the same expressions, so a few products were rounded once in one kernel
++	// and twice in the other (results/perf0009/README.md Sec. 2: < 0.0001 % of the pixels).
++	//
++	// The helpers below are the PTX ops with an explicit .rn rounding, which are never contracted,
++	// split or reassociated: their result is a fixed function of their operands in every kernel and
++	// under every schedule. Every multiply-add of the interleaved splat is written with them; the
++	// spelling (which products are fused) follows what nvcc chose for the patch-0008 source where it
++	// could (the operand of an add that is a product is fused, as LLVM's DAG combiner does), so the
++	// instruction count is unchanged and the image is expected to differ from patch 0009's only in
++	// isolated pixels. Divisions / reciprocals stay the compiler's (-prec-div=false: a MUFU-based
++	// sequence, deterministic, never fused) and only feed explicitly rounded ops, min / max or compares.
++	//
++	// Host (tests/cpp/test_camera_effects.cpp): std::fma for fma_rn and plain float operations for
++	// the others; the test must be compiled with -ffp-contract=off (tests/test_camera_effects_parity.py
++	// does), so that the host compiler does not fuse them either.
++	GPSDOF_HD float fma_rn(const float a, const float b, const float c) {
++#if defined(__CUDA_ARCH__)
++		return __fmaf_rn(a, b, c);
++#else
++		return std::fma(a, b, c);
++#endif
++	}
++	GPSDOF_HD float mul_rn(const float a, const float b) {
++#if defined(__CUDA_ARCH__)
++		return __fmul_rn(a, b);
++#else
++		return a * b;
++#endif
++	}
++	GPSDOF_HD float add_rn(const float a, const float b) {
++#if defined(__CUDA_ARCH__)
++		return __fadd_rn(a, b);
++#else
++		return a + b;
++#endif
++	}
++	GPSDOF_HD float sub_rn(const float a, const float b) {
++#if defined(__CUDA_ARCH__)
++		return __fsub_rn(a, b);
++#else
++		return a - b;
++#endif
++	}
++	GPSDOF_HD float sqrt_rn(const float a) {
++#if defined(__CUDA_ARCH__)
++		return __fsqrt_rn(a);
++#else
++		return std::sqrt(a);
++#endif
++	}
++	GPSDOF_HD float exp_fast(const float a) { // __expf: ex2.approx of a * log2(e), no add to fuse with
++#if defined(__CUDA_ARCH__)
++		return __expf(a);
++#else
++		return std::exp(a);
++#endif
++	}
++
++	// [patch 0010] Lower-triangular factor L = [[c0, 0], [c1, c2]] of the screen covariance
++	// (cov.x, cov.y, cov.z): the pinhole sample position is mu + L xy (GPS's splatGaussianPoint).
++	struct SampleFactor {
++		float c0, c1, c2;
++	};
++	GPSDOF_HD SampleFactor sample_factor(const glm::vec3& cov) {
++		SampleFactor L;
++		L.c0 = sqrt_rn(cov.x);
++		L.c1 = cov.y / L.c0;                          // quotient feeds only fma_rn below
++		L.c2 = sqrt_rn(fma_rn(-L.c1, L.c1, cov.z));   // sqrt(cov.z - c1^2)
++		return L;
++	}
++
++	// [patch 0010] q0 = b + L xy (unrounded sample position of the class base b):
++	//   x = fma(c0, xy.x, b.x),  y = fma(c2, xy.y, fma(c1, xy.x, b.y))
++	GPSDOF_HD glm::vec2 sample_point(const glm::vec2& b, const SampleFactor& L, const float ux, const float uy) {
++		return glm::vec2(fma_rn(L.c0, ux, b.x), fma_rn(L.c2, uy, fma_rn(L.c1, ux, b.y)));
++	}
++
++	// [patch 0010] Conic (inverse covariance) of the pinhole footprint, CudaMath::conic(cov, 1 / det)
++	// with the products pinned (no rounding change: GPS has no add after them).
++	GPSDOF_HD glm::vec3 splat_conic(const glm::vec3& cov, const float det) {
++		const float inv_det = 1.0f / det;
++		return glm::vec3(mul_rn(cov.z, inv_det), mul_rn(-cov.y, inv_det), mul_rn(cov.x, inv_det));
++	}
++
++	// [patch 0010] Half extent ceil(trunc sqrt(diag Sigma)) of compute2DGaussianBounds3DGS (same value).
++	GPSDOF_HD glm::vec2 splat_extent(const glm::vec3& cov, const float trunc) {
++		return glm::vec2(ceilf(mul_rn(trunc, sqrt_rn(cov.x))), ceilf(mul_rn(trunc, sqrt_rn(cov.z))));
++	}
++
++	// [patch 0010] Render-buffer pixel of an NDC point, (ndc * 0.5 + 0.5) * (W, H) as GPS writes it.
++	GPSDOF_HD glm::vec2 ndc_to_pixel(const float nx, const float ny, const int width, const int height) {
++		return glm::vec2(mul_rn(fma_rn(nx, 0.5f, 0.5f), static_cast<float>(width)),
++			mul_rn(fma_rn(ny, 0.5f, 0.5f), static_cast<float>(height)));
++	}
++
++	// [patch 0010] delta = mu - (x, y) of GPS's splat (pixel corner convention).
++	GPSDOF_HD glm::vec2 pixel_delta(const glm::vec2& m, const int x, const int y) {
++		return glm::vec2(sub_rn(m.x, static_cast<float>(x)), sub_rn(m.y, static_cast<float>(y)));
++	}
++
++	// [patch 0010] CudaMath::gaussian_value(conic, d) = exp(-0.5 (cx dx^2 + cz dy^2) - cy dx dy) with every
++	// rounding pinned (the fusion pattern nvcc picks for the GPS source):
++	//   q = fma(cx dx, dx, (cz dy) dy),  sigma = fma(-0.5, q, -(cy dx) dy)
++	GPSDOF_HD float gaussian_weight(const glm::vec3& conic, const glm::vec2& d) {
++		const float q = fma_rn(mul_rn(conic.x, d.x), d.x, mul_rn(mul_rn(conic.z, d.y), d.y));
++		const float sigma = fma_rn(-0.5f, q, -mul_rn(mul_rn(conic.y, d.x), d.y));
++		if (sigma > 0.0f) return 0.0f;
++		return exp_fast(sigma);
++	}
++
++	// [patch 0010] CudaMath::convert_view_depth(float): the 28-bit depth of view depth z (before << DEPTH_SHIFT).
++	// GPS's expression has no product followed by an add, so this is the same value; the subtractions and
++	// the scale are pinned anyway, the quotient is the compiler's division.
++	GPSDOF_HD uint64_t depth_quantize(const float z, const float near_plane, const float far_plane, const uint64_t depth_max) {
++		const float t = fminf(fmaxf(sub_rn(fabsf(z), near_plane) / sub_rn(far_plane, near_plane), 0.0f), 1.0f);
++		return static_cast<uint64_t>(mul_rn(t, static_cast<float>(depth_max))) & depth_max;
++	}
++
++	// [patch 0010] Shutter-open state of a Gaussian for the interleaved transform, from the clip-space
++	// position at shutter open (clip.w = positive view depth, > 1e-6 checked by the caller):
++	//   p_o = ndc_to_pixel(clip.xy / clip.w),  d = p_close - p_o,  dz = z_close - clip.w
++	//   motion_max > 0 and |d| > motion_max: d and dz scaled by k = motion_max / |d| (the 3D segment is
++	//   shortened towards the shutter-close end, as v1's clamp of the screen motion); otherwise k = 1
++	//   p_open = p_close - k d,  z_open = max(z_close - k dz, 0.2)  (the near limit of the shutter-close test)
++	// motion_max <= 0 means no clamp.
++	GPSDOF_HD void open_state(const glm::vec4& clip_open, const glm::vec2& p_close, const float z_close,
++		const float motion_max, const int width, const int height, glm::vec2& p_open, float& z_open) {
++		const float nx = clip_open.x / clip_open.w, ny = clip_open.y / clip_open.w;
++		// d = p_close - (n * 0.5 + 0.5) * W: the last product is fused into the subtraction
++		const glm::vec2 d(fma_rn(-fma_rn(nx, 0.5f, 0.5f), static_cast<float>(width), p_close.x),
++			fma_rn(-fma_rn(ny, 0.5f, 0.5f), static_cast<float>(height), p_close.y));
++		const float dz = sub_rn(z_close, clip_open.w);
++		if (motion_max > 0.0f) {
++			const float len = sqrt_rn(fma_rn(d.x, d.x, mul_rn(d.y, d.y)));
++			if (len > motion_max) {
++				const float k = motion_max / len;
++				p_open = glm::vec2(fma_rn(-d.x, k, p_close.x), fma_rn(-d.y, k, p_close.y));
++				z_open = fmaxf(fma_rn(-dz, k, z_close), 0.2f);
++				return;
++			}
++		}
++		p_open = glm::vec2(sub_rn(p_close.x, d.x), sub_rn(p_close.y, d.y));
++		z_open = fmaxf(sub_rn(z_close, dz), 0.2f);
++	}
++
++	// [patch 0010] Screen motion p_close - p_open of the interleaved splat.
++	GPSDOF_HD glm::vec2 motion_segment(const glm::vec2& p_open, const glm::vec2& p_close) {
++		return glm::vec2(sub_rn(p_close.x, p_open.x), sub_rn(p_close.y, p_open.y));
++	}
++
+ 	// ---------------- [patch 0007] interleaved sampling: host/device helpers ----------------
+ 
+ 	// Class of render-buffer sub-pixel (x, y); also correct for negative coordinates.
+@@ -478,14 +646,14 @@ namespace GpsDof {
+ #endif
+ 	}
+ 
+-	// g(z) = clamp(1/z_f - 1/z, -g_max, g_max)
++	// g(z) = clamp(1/z_f - 1/z, -g_max, g_max)   [0010: explicit subtraction of the reciprocal]
+ 	GPSDOF_HD float defocus_g(const float inv_zf, const float z, const float g_max) {
+-		return fminf(fmaxf(inv_zf - 1.0f / z, -g_max), g_max);
++		return fminf(fmaxf(sub_rn(inv_zf, 1.0f / z), -g_max), g_max);
+ 	}
+ 
+ 	// Depth of class s with shutter time t: z_open + t (z_close - z_open).
+ 	GPSDOF_HD float class_depth(const float t, const float z_open, const float dz) {
+-		return fmaf(t, dz, z_open);
++		return fma_rn(t, dz, z_open);
+ 	}
+ 
+ 	// Point b moved by the offset of class s (lens_px = InterleaveSamples::lens_px_{x,y}[s], t = shutter[s]):
+@@ -493,17 +661,17 @@ namespace GpsDof {
+ 	//   motion:     b + t (p_close - p_open) + lens_px * g(z_open + t dz)
+ 	// With b = the class's base mean (p_close, or p_open under motion) this is mu_s; with
+ 	// b = base + L xy it is the unrounded candidate position q_s = q0 + off_s. Every step is
+-	// an explicit fmaf, so (i) the compiler cannot hoist per-class products out of the sample
+-	// loop (an fmaf cannot be split without changing its rounding) and (ii) the class test
+-	// and the recomputation for the accepted class agree bit for bit.
++	// an explicit fma (fma_rn since 0010), so (i) the compiler cannot hoist per-class products out
++	// of the sample loop (an fma cannot be split without changing its rounding) and (ii) the class
++	// test and the recomputation for the accepted class agree bit for bit.
+ 	template<bool MOTION, bool DOF>
+ 	GPSDOF_HD glm::vec2 class_point(const float lx, const float ly, const float t, const glm::vec2& b,
+ 		const float g, const glm::vec2& motion, const float z_open, const float dz, const float inv_zf, const float g_max) {
+ 		float gs = g;
+ 		if constexpr (MOTION && DOF) gs = defocus_g(inv_zf, class_depth(t, z_open, dz), g_max);
+ 		glm::vec2 r = b;
+-		if constexpr (MOTION) r = glm::vec2(fmaf(t, motion.x, r.x), fmaf(t, motion.y, r.y));
+-		if constexpr (DOF) r = glm::vec2(fmaf(lx, gs, r.x), fmaf(ly, gs, r.y));
++		if constexpr (MOTION) r = glm::vec2(fma_rn(t, motion.x, r.x), fma_rn(t, motion.y, r.y));
++		if constexpr (DOF) r = glm::vec2(fma_rn(lx, gs, r.x), fma_rn(ly, gs, r.y));
+ 		return r;
+ 	}
+ 
+@@ -558,13 +726,64 @@ namespace GpsDof {
+ 		const float z_open, const float z_close, const glm::vec2& ext, glm::vec2& lo, glm::vec2& hi) {
+ 		glm::vec2 m(1.0f); // 1 px slack: the per-class means are evaluated in a different order (rounding)
+ 		if (p.dof_enabled) {
++			// defocus_g_max is 3e38 without a CoC clamp (coc_max <= 0): then g0, g1 are the true |g|
+ 			const float gm = defocus_g_max(p);
+-			const float g0 = fminf(fabsf(1.0f / p.focus_distance - 1.0f / z_open), gm);
+-			const float g1 = fminf(fabsf(1.0f / p.focus_distance - 1.0f / z_close), gm);
+-			m += p.focal * p.lens_absmax * fmaxf(g0, g1);
++			const float g0 = fminf(fabsf(sub_rn(1.0f / p.focus_distance, 1.0f / z_open)), gm);
++			const float g1 = fminf(fabsf(sub_rn(1.0f / p.focus_distance, 1.0f / z_close)), gm);
++			const float g = fmaxf(g0, g1);
++			m = glm::vec2(fma_rn(mul_rn(p.focal.x, p.lens_absmax.x), g, 1.0f), fma_rn(mul_rn(p.focal.y, p.lens_absmax.y), g, 1.0f));
+ 		}
+-		lo = glm::min(p_open, p_close) - m - ext;
+-		hi = glm::max(p_open, p_close) + m + ext;
++		lo = glm::vec2(sub_rn(sub_rn(fminf(p_open.x, p_close.x), m.x), ext.x), sub_rn(sub_rn(fminf(p_open.y, p_close.y), m.y), ext.y));
++		hi = glm::vec2(add_rn(add_rn(fmaxf(p_open.x, p_close.x), m.x), ext.x), add_rn(add_rn(fmaxf(p_open.y, p_close.y), m.y), ext.y));
++	}
++
++	// ---------------- [patch 0010] the splat body shared by every interleaved schedule ----------------
++
++	// Tile-aligned bounds of the pinhole footprint at mu_s: tile_bounds(mu_s - ext, mu_s + ext).
++	GPSDOF_HD bool class_tile_bounds(const glm::vec2& m, const glm::vec2& ext, const int width, const int height,
++		glm::ivec2& out_min, glm::ivec2& out_max) {
++		return tile_bounds(glm::vec2(sub_rn(m.x, ext.x), sub_rn(m.y, ext.y)), glm::vec2(add_rn(m.x, ext.x), add_rn(m.y, ext.y)),
++			width, height, out_min, out_max);
++	}
++
++	// Class test of candidate (q0, s): does floor(q_s) lie in class s? (patch 0008's per-xy loop)
++	template<int R, bool MOTION, bool DOF>
++	GPSDOF_HD bool class_hit(const float lx, const float ly, const float t, const int s, const glm::vec2& q0,
++		const float g, const glm::vec2& motion, const float z_open, const float dz, const float inv_zf, const float g_max) {
++		const glm::vec2 q = class_point<MOTION, DOF>(lx, ly, t, q0, g, motion, z_open, dz, inv_zf, g_max);
++		return class_of_pow2<R>(floor_low_bits(q.x), floor_low_bits(q.y)) == s;
++	}
++
++	// GPS's per-sample tests for pixel (x, y) of the pinhole Gaussian with mean m and tile bounds
++	// [bmin, bmax): inside the bounds, and opacity * gaussian_weight(m - (x, y)) not below 1/255 (the
++	// pinhole cutoff; interleaved sampling never scales it).
++	GPSDOF_HD bool splat_accept(const glm::vec2& m, const glm::ivec2& bmin, const glm::ivec2& bmax, const int x, const int y,
++		const glm::vec3& conic, const float opacity) {
++		if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return false;
++		return !(mul_rn(opacity, gaussian_weight(conic, pixel_delta(m, x, y))) < GPSDOF_ALPHA_CUTOFF);
++	}
++
++	// The splat body of an accepted candidate (q0, class s with table entries lx, ly, t) of the Gaussian
++	// (base, g | motion, z_open, dz; conic, ext, opacity), called with bit-identical arguments by patch
++	// 0008's per-lane accept loop and by patch 0009's warp-compacted consumer:
++	//   q_s = class_point(q0) -> pixel (x, y) = floor(q_s);  mu_s = class_point(base);  tile bounds of the
++	//   pinhole footprint at mu_s;  splat_accept;  (MOTION) the class depth z_s = class_depth(t).
++	// Returns true iff the candidate reaches the depth-tested write (depth word: depth_quantize(z_s), or the
++	// Gaussian's depth without motion).
++	template<bool MOTION, bool DOF>
++	GPSDOF_HD bool class_splat(const float lx, const float ly, const float t, const glm::vec2& q0, const glm::vec2& base,
++		const float g, const glm::vec2& motion, const float z_open, const float dz, const float inv_zf, const float g_max,
++		const glm::vec2& ext, const glm::vec3& conic, const float opacity, const int width, const int height,
++		int& x, int& y, float& z_s) {
++		const glm::vec2 q = class_point<MOTION, DOF>(lx, ly, t, q0, g, motion, z_open, dz, inv_zf, g_max); // = the class test's q_s
++		x = floor_to_int(q.x);
++		y = floor_to_int(q.y);
++		const glm::vec2 m = class_point<MOTION, DOF>(lx, ly, t, base, g, motion, z_open, dz, inv_zf, g_max);
++		glm::ivec2 bmin, bmax;
++		if (!class_tile_bounds(m, ext, width, height, bmin, bmax)) return false;
++		if (!splat_accept(m, bmin, bmax, x, y, conic, opacity)) return false;
++		z_s = MOTION ? class_depth(t, z_open, dz) : 0.0f;
++		return true;
+ 	}
+ 
+ 	// ---------------- [patch 0009] warp-cooperative compaction: index math and staging layout ----------------
+-- 
+2.43.0
+
