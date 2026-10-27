@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-10-27 — patch 0010 合入 main（FMA 确定性 + 默认不截断），等 GPU 验证与不截断重跑
+
+- 交错溅射的全部算术（q0、q_s、μ_s、快门插值、tile 边界、Mahalanobis 权重、深度量化、抽样的 Box–Muller）改为显式 `__fmaf_rn/__fmul_rn/__fadd_rn`，压缩开/关两条路径调用同一套 helper；针孔/moment kernel 不动。主机仿真 4000 warp 0 不匹配；主机测试改用 `-ffp-contract=off`。
+- 默认 `coc_max_px = motion_max_px = 0`（不截断），CLI/headless/GUI 一致；基线脚本已确认把 0/缺省当作不截断。**注意**：`eval/make_jobs.py` 在效果缺省时仍写 `coc_max_px = 64`，重跑时配置必须显式写 0（或沿用 nc 效果）。
+- 合并树验证：10 个 patch 干净应用、0001–0009 逐字节不变、clang 29/29、parity 通过、pipeline 通过。预期帧时间影响 ≤ 1%。
+- **SSH agent**：按 `docs/gps_notes.md`「Patch 0010」六项核对（压缩开/关 PFM 逐字节一致、0010 vs 0009 帧时间 ≤ 2%、针孔/moment 逐字节不变、寄存器 ±2、缺省=显式 0=nc）；通过后按 daily §22 顺序做不截断重跑（E3 → E8-Q/QF → E4/E8-S → 主表与主图）。
+
+---
+
 ## 2026-10-27（PDT 04:00–06:00，SSH agent）— E9 时间对画质、红斑核对
 
 详见 [`docs/daily/2026-10-27.md`](daily/2026-10-27.md) §19–21 和 [`docs/experiments_record.md`](experiments_record.md) 的 E9 一节。
