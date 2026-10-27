@@ -143,6 +143,15 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
     for e in man["pairs"]:
         tp, rp = e["test"], e["ref"]
         if not (os.path.exists(tp) and os.path.exists(rp)):
+            # speed runs (``timing_rows``) render no reference: GPS timing without image metrics
+            gj = os.path.splitext(tp)[0] + ".json"
+            if man.get("timing_rows") and os.path.exists(gj):
+                row = dict(e.get("meta", {}))
+                row.setdefault("method", DEFAULT_METHOD)
+                row.update({"test": os.path.basename(tp), "ref": "", "status": "ok"})
+                with open(gj) as f:
+                    _gps_timing(row, json.load(f))
+                rows.append(row)
             continue
         timg, rimg = read_image(tp), read_image(rp)
         m = compare(timg, rimg, space, use_lpips, use_flip)
@@ -165,10 +174,7 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
         if os.path.exists(gps_json):
             with open(gps_json) as f:
                 g = json.load(f)
-            row.update({"gpu_ms_median": g.get("gpu_ms_median"), "wall_ms_median": g.get("wall_ms_median"),
-                        "points_mean": g.get("points_mean")})
-            for k, v in (g.get("stage_ms_mean") or {}).items():
-                row[f"stage_{k}_ms"] = v
+            _gps_timing(row, g)
             if _echo(g, "frame_sampler") is not None:   # patch 0008 report field
                 row["frame_sampler"] = _echo(g, "frame_sampler")
             exp = e.get("expect")
@@ -187,7 +193,33 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
                           "built with patch 0007 (method / interleave) and 0008 (frame_sampler)? "
                           "(methods may all have rendered the default)")
         rows.append(row)
+    # gsplat timing jobs (E8, eval/tools/time_gsplat.py): speed only, quality columns empty
+    for t in man.get("timings") or []:
+        if not os.path.exists(t["json"]):
+            continue
+        with open(t["json"]) as f:
+            g = json.load(f)
+        row = dict(t.get("meta", {}))
+        row.setdefault("method", DEFAULT_METHOD)
+        row.update({"test": os.path.basename(t["json"]), "ref": "", "status": g.get("status", "ok")})
+        for k in ("gpu_ms_median", "wall_ms_median", "peak_mem_mb", "peak_reserved_mb", "device_used_mb",
+                  "renders_per_frame", "n_gaussians"):
+            if g.get(k) is not None:
+                row[k] = g[k]
+        if g.get("error"):
+            row["error"] = g["error"]
+        rows.append(row)
     return rows
+
+
+def _gps_timing(row, g):
+    """Copy the timing fields of a gps_headless per-job JSON into a metrics row."""
+    row.update({"gpu_ms_median": g.get("gpu_ms_median"), "wall_ms_median": g.get("wall_ms_median"),
+                "points_mean": g.get("points_mean")})
+    if g.get("gpu_mem_used_mb") is not None:
+        row["gpu_mem_used_mb"] = g["gpu_mem_used_mb"]
+    for k, v in (g.get("stage_ms_mean") or {}).items():
+        row[f"stage_{k}_ms"] = v
 
 
 def write_csv(rows, path):

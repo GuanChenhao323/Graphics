@@ -14,6 +14,15 @@ Configs with ``methods:`` fan GPS jobs out per method; metrics.csv gets a ``meth
 (``default`` for configs without ``methods:``) and summary.md groups by it. ``baselines:``
 run after the reference (step ``baseline``) on the reference GPU. With ``crops:`` the
 metrics step also writes metrics_crops.csv and a crop table in summary.md.
+
+E8 (eval/configs/e8_baselines.yaml): step ``gsplat_time`` runs eval/tools/time_gsplat.py on
+<run>/jobs_gsplat_time.json (config ``gsplat_time:``) on the reference GPU; the metrics step
+puts its per-job reports into metrics.csv as rows with variant ``timing`` (method = row name,
+status ok / OOM / error, quality columns empty). ``--scene`` takes a comma separated list.
+
+    python eval/run_eval.py eval/configs/e8_baselines.yaml --scene quality
+    python eval/run_eval.py eval/configs/e8_baselines.yaml --scene x1,x4,x9,x16,truck \
+        --steps jobs,gps,gsplat_time,metrics
 """
 from __future__ import annotations
 
@@ -74,7 +83,7 @@ def summarize(rows, run, crop_rows=None):
     table = []
     for (eff, var, meth, fr), rs in sorted(groups.items()):
         rec = {"effect": eff, "variant": var, "method": meth, "frames": fr, "spp": rs[0]["spp"],
-               "psnr": _mean(r["psnr"] for r in rs), "ssim": _mean(r["ssim"] for r in rs),
+               "psnr": _mean(r.get("psnr") for r in rs), "ssim": _mean(r.get("ssim") for r in rs),
                "lpips": _mean(r.get("lpips") for r in rs), "flip": _mean(r.get("flip") for r in rs),
                "gpu_ms": _mean(r.get("gpu_ms_median") for r in rs), "points": _mean(r.get("points_mean") for r in rs),
                "n": len(rs)}
@@ -195,11 +204,26 @@ def run_config(a, cfg_raw, tag=None):
             gpu = choose_gpu(a.ref_gpu, b["need_gb"])
             cmd = [sys.executable, b["script"], "--jobs", b["jobs"], "--model-path", scene["model_path"],
                    "--camera-path", scene["camera_path"], "--width", str(scene["width"]), "--out-dir", b["out_dir"]]
+            cmd += [str(x) for x in b.get("args") or []]
             p, log = launch(cmd, gpu, os.path.join(run, "logs", f"baseline_{b['name']}.log"))
             p.wait()
             log.close()
             if p.returncode != 0:
                 sys.exit(f"baseline {b['name']} failed, see {run}/logs/baseline_{b['name']}.log")
+
+    if "gsplat_time" in steps and man.get("gsplat_time"):
+        gt = man["gsplat_time"]
+        gpu = choose_gpu(a.ref_gpu, gt["need_gb"])
+        cmd = [sys.executable, os.path.join(HERE, "tools", "time_gsplat.py"), "--jobs", gt["jobs"],
+               "--model-path", scene["model_path"], "--camera-path", scene["camera_path"],
+               "--width", str(scene["width"]), "--out-dir", gt["out_dir"], "--backend", a.gsplat_time_backend]
+        if a.fake_oom_gaussians is not None:
+            cmd += ["--fake-oom-gaussians", str(a.fake_oom_gaussians)]
+        p, log = launch(cmd, gpu, os.path.join(run, "logs", "gsplat_time.log"))
+        p.wait()
+        log.close()
+        if p.returncode != 0:   # OOM is recorded per job and is not a failure
+            sys.exit(f"gsplat_time failed, see {run}/logs/gsplat_time.log")
 
     if "metrics" in steps:
         crop_rows = []
@@ -227,8 +251,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--out", default=None, help="run dir (with 'scenes:': parent dir of the per-scene runs)")
-    ap.add_argument("--steps", default="jobs,ref,gps,baseline,metrics,plots")
-    ap.add_argument("--scene", default=None, help="only this tag of a config with 'scenes:' (default: all)")
+    ap.add_argument("--steps", default="jobs,ref,gps,baseline,gsplat_time,metrics,plots")
+    ap.add_argument("--scene", default=None,
+                    help="only these tags (comma separated) of a config with 'scenes:' (default: all)")
     ap.add_argument("--reference-from", default=None,
                     help="comma separated run dirs whose identical references are reused (replaces the config's)")
     ap.add_argument("--gps-bin", default=DEFAULT_GPS_BIN)
@@ -240,12 +265,15 @@ def main(argv=None):
     ap.add_argument("--ref-backend", default="gsplat")
     ap.add_argument("--no-lpips", action="store_true")
     ap.add_argument("--no-flip", action="store_true")
+    ap.add_argument("--gsplat-time-backend", default="gsplat", choices=["gsplat", "fake"],
+                    help="fake = CPU stand-in for tests/test_pipeline_cpu.py only")
+    ap.add_argument("--fake-oom-gaussians", type=float, default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     with open(a.config) as f:
         cfg = yaml.safe_load(f)
     tags = make_jobs.scene_tags(cfg)
     if a.scene is not None:
-        tags = [a.scene]
+        tags = [t for t in a.scene.split(",") if t]
     if not tags:
         return [run_config(a, cfg)]
     return [run_config(a, cfg, t) for t in tags]

@@ -13,6 +13,12 @@ of the comparison.
     # or for the jobs of a run (renders pinhole colour + expected depth with gsplat itself)
     python eval/baselines/postprocess_dof.py --jobs runs/dof_bicycle/jobs_ref.json \
         --model-path data/models/bicycle --width 1920 --out-dir runs/dof_bicycle/baseline_pp
+
+E8 ("GPS + post-process DoF"): a job with ``color_from`` (make_jobs ``color_from_method``) takes
+its colour from that image -- the converged GPS pinhole frame -- and only the depth from gsplat
+(GPS's --save-depth is the nearest point of the last frame, too noisy for layering). Without
+``color_from`` (or when the file is missing, with a warning) the gsplat pinhole colour is used.
+The filter runs on the CPU and is not timed (E8 reports its speed as n.a.).
 """
 from __future__ import annotations
 
@@ -115,11 +121,20 @@ def main():
             continue
         cam = job_camera(job, cams, a.width)
         color, depth = render_color_depth_gsplat(scene, cam)
+        src = "gsplat"
+        if job.get("color_from"):
+            if os.path.exists(job["color_from"]):
+                c = read_image(job["color_from"])[..., :3]
+                if c.shape[:2] != color.shape[:2]:
+                    raise ValueError(f"{job['color_from']}: {c.shape[:2]} != render size {color.shape[:2]}")
+                color, src = c, job["color_from"]
+            else:
+                print(f"WARNING: {job['name']}: color_from {job['color_from']} missing, using the gsplat colour")
         t0 = time.time()
         img = layered_dof(color, depth, cam.fy, job["dof"]["aperture_radius"], job["dof"]["focus_distance"],
                           a.layers, job["dof"].get("coc_max_px"))
         write_image_set(os.path.join(a.out_dir, job["name"]), img)
-        print(f"{job['name']}: {time.time() - t0:.1f}s (CPU filter)")
+        print(f"{job['name']}: {time.time() - t0:.1f}s (CPU filter), colour from {src}")
 
 
 if __name__ == "__main__":

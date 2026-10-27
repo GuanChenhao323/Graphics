@@ -1,0 +1,105 @@
+# E8 (docs/plan_v2_interleaved.md Sec. 5.1): the full baseline set = the report's main table.
+# Rows (method labels in metrics.csv; eval/plots.py e8_table maps them to the table rows):
+#   gs_pinhole   3DGS pinhole (gsplat)            quality: the pinhole reference image of the same
+#                                                 camera (= one gsplat render) vs the blurred reference;
+#                                                 speed: time_gsplat mode pinhole
+#   gps_pinhole  GPS pinhole                      methods: kind pinhole (GPS job without dof/motion)
+#   accum16/64   3DGS accumulation buffer N       quality = reference by construction (the reference
+#                                                 IS this estimator with N = 256 / 128); accum64 also
+#                                                 pairs the reference's own 64-sample checkpoint where
+#                                                 it exists (dof16 from T4); speed: time_gsplat accum
+#   dofgs        3DGS + DOF-GS-style per-Gaussian CoC (+ motion: covariance += d d^T/12, docs/math.md
+#                Sec. 3); eval/baselines/dofgs_gsplat.py; speed: time_gsplat mode dofgs
+#   postdof      GPS + post-process DoF           eval/baselines/postprocess_dof.py on the 64-frame GPS
+#                                                 pinhole colour (color_from_method); DoF only; the
+#                                                 filter is a CPU reference -> speed n.a.
+#   moment       GPS + v1 moment matching         (ablation)
+#   r2           GPS + interleaved R=2 (ours)     headless default frame sampler (ld_fixed_jitter)
+#   r4           GPS + interleaved R=4            extra row
+#
+# Two parts in one config via scenes: (run_eval --scene ...):
+#   quality      bicycle c000/c050/c100, pinhole + dof16 + mbcam48, 64 frames, crops from E3;
+#                references reused from E1/E3/T4/mb_ablation (nothing re-rendered)
+#   x1 x4 x9 x16 truck   speed: 8 cameras (= E4), 32 frames, pinhole / dof16 / mbcam48 for every
+#                row, no reference (timing_rows: metrics.csv rows with times only)
+# Server sequence: scripts/run_e8.sh [--quality-only | --speed-only].
+#   python eval/run_eval.py eval/configs/e8_baselines.yaml --scene quality --reference-from <E1>,<E3>,<T4>,<MB>
+#   python eval/run_eval.py eval/configs/e8_baselines.yaml --scene x1,x4,x9,x16,truck \
+#       --steps jobs,gps,gsplat_time,metrics
+#   python eval/plots.py e8_table --quality runs/e8_baselines_quality --speed runs/e8_baselines_{x1,x4,x9,x16,truck} \
+#       --out results/e8
+# Timing protocol (what one "frame" is per row): docs/headless_jobs.md "E8 timing protocol".
+name: e8_baselines
+# --- speed part (top level; the quality scene overrides it below) ----------------------------
+scene: {model_path: data/synthetic/bicycle_dc_x1, width: 1920}
+cameras: {every: 25, max: 8}                       # = e4_scaling_v2 (same camera path)
+resources: {gps_gb: 10, gsplat_gb: 10}
+timing_rows: true
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [32]
+  warmup_frames: 8
+  occlusion_culling: false
+  hierarchical_culling: true
+  save_png: false
+reference: {samples: 1}                            # speed scenes render no reference
+effects:
+  - {name: pinhole}
+  - name: dof16
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: mbcam48
+    motion: {camera_shift_px: 48}
+    reference_samples: 128
+methods:
+  - {name: gps_pinhole, method: pinhole}           # GPS pinhole on the blurred effects' cameras
+  - {name: moment, method: moment}
+  - {name: r2, method: interleaved, interleave: 2} # ours, default frame sampler
+  - {name: r4, method: interleaved, interleave: 4}
+gsplat_time:                                       # eval/tools/time_gsplat.py, same frames / warm-up / SS
+  rows:
+    - {name: gs_pinhole, mode: pinhole}
+    - {name: accum16, mode: accum, samples: 16}
+    - {name: accum64, mode: accum, samples: 64}
+    - {name: dofgs, mode: dofgs}
+variants:
+  - {name: ours}
+scenes:
+  - tag: quality
+    model_path: data/models/bicycle
+    config:
+      cameras: [0, 50, 100]
+      resources: {gps_gb: 10, ref_gb: 8}
+      timing_rows: false
+      gsplat_time: null
+      gps:
+        samples_per_pixel: 1
+        supersampling_factor: 2
+        frames: [64]
+        warmup_frames: 4
+        occlusion_culling: false
+        hierarchical_culling: true
+      reference: {samples: 256, checkpoints: [32, 64, 128, 256]}
+      reference_from: [runs/e1_interleave_bicycle, runs/e3_multilayer_bias, runs/t4_dof_bicycle,
+                       runs/mb_ablation_bicycle]
+      effects:                                     # = t4_dof_bicycle pinhole/dof16, mb_ablation mbcam48
+        - {name: pinhole}
+        - name: dof16
+          dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+        - name: mbcam48
+          motion: {camera_shift_px: 48}
+          reference_samples: 128
+      crops:                                       # = e3_multilayer_bias.yaml (derivation there)
+        - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}
+        - {name: white_object, camera: 50, rect: [945, 840, 1365, 975]}
+        - {name: bike_frame, camera: 0, rect: [585, 270, 1230, 735]}
+      baselines:
+        - {name: gs_pinhole, from_effect: pinhole, effects: [dof16, mbcam48]}
+        - {name: accum64, from_reference: {checkpoint: 64}, effects: [dof16, mbcam48]}
+        - {name: dofgs, script: dofgs_gsplat, effects: [dof16, mbcam48]}
+        - {name: postdof, script: postprocess_dof, effects: [dof16], color_from_method: gps_pinhole}
+  - {tag: x1, model_path: data/synthetic/bicycle_dc_x1, resources: {gps_gb: 10, gsplat_gb: 10}}
+  - {tag: x4, model_path: data/synthetic/bicycle_dc_x4, resources: {gps_gb: 20, gsplat_gb: 20}}
+  - {tag: x9, model_path: data/synthetic/bicycle_dc_x9, resources: {gps_gb: 35, gsplat_gb: 35}}
+  - {tag: x16, model_path: data/synthetic/bicycle_dc_x16, resources: {gps_gb: 55, gsplat_gb: 55}}
+  - {tag: truck, model_path: data/models/truck, resources: {gps_gb: 10, gsplat_gb: 10}}

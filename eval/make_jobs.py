@@ -43,8 +43,22 @@ Plan-v2 extensions (all optional; a config without them expands exactly as befor
   reference_from: [run dirs] -> reuse reference images of earlier runs whose reference job is
                                 identical (same scene, camera, resolved dof/motion, samples,
                                 background); matching references are symlinked into <run>/ref
-  scenes: [{tag, model_path, ...}] + --scene TAG
-                             -> one config for several scenes (scaling); the run is <name>_<tag>
+  scenes: [{tag, model_path, ..., config: {...}}] + --scene TAG
+                             -> one config for several scenes (scaling); the run is <name>_<tag>;
+                                ``config`` replaces top-level keys for that scene (E8 quality part)
+
+E8 extensions (docs/plan_v2_interleaved.md Sec. 5.1)
+  methods[].method: pinhole  -> GPS job without the effect's dof / motion, paired with the
+                                blurred reference ("GPS pinhole" row)
+  baselines[].from_effect / from_reference / args / color_from_method
+                             -> rows whose test image already exists (3DGS pinhole = pinhole
+                                reference; accumulation buffer = reference checkpoint), extra
+                                script arguments, GPS colour input for postprocess_dof
+  gsplat_time: {rows: [{name, mode: pinhole|accum|dofgs, samples}], frames, warmup_frames, ...}
+                             -> jobs_gsplat_time.json for eval/tools/time_gsplat.py (step
+                                ``gsplat_time``) and manifest ``timings`` (rows of metrics.csv)
+  timing_rows: true          -> metrics.csv also gets timing-only rows for GPS jobs whose
+                                reference is absent (speed runs render no reference)
 """
 from __future__ import annotations
 
@@ -67,7 +81,7 @@ GPS_DEFAULTS = {"samples_per_pixel": 1, "supersampling_factor": 2, "frames": [16
                 "occlusion_culling": True, "hierarchical_culling": True, "reduce_point_count": True,
                 "scale_alpha_cutoff": True, "save_depth": False, "save_png": True}
 
-METHOD_KINDS = ("interleaved", "moment")
+METHOD_KINDS = ("interleaved", "moment", "pinhole")   # pinhole: E8 "GPS pinhole" row (effect stripped)
 INTERLEAVE_R = (1, 2, 4)
 FRAME_SAMPLERS = ("ld_fixed_jitter", "ld", "random")   # gps_headless "frame_sampler" (patch 0008)
 HEADLESS_DEFAULT_R = 2                                 # patch 0008 (0007: 4)
@@ -96,7 +110,9 @@ def parse_methods(cfg):
         kind = m.get("method", "interleaved")
         if kind not in METHOD_KINDS:
             raise ValueError(f"methods[{name}]: method must be one of {METHOD_KINDS}, got {kind!r}")
-        fields = {"method": kind}
+        # "pinhole" = the plain GPS image paired with the blurred reference: the job gets no
+        # dof / motion block and no method fields (headless pinhole path)
+        fields = {} if kind == "pinhole" else {"method": kind}
         R = None
         if m.get("interleave") is not None:
             if kind != "interleaved":
@@ -106,6 +122,8 @@ def parse_methods(cfg):
                 raise ValueError(f"methods[{name}]: interleave must be one of {INTERLEAVE_R}, got {R}")
             fields["interleave"] = R
         if m.get("frame_sampler") is not None:
+            if kind == "pinhole":
+                raise ValueError(f"methods[{name}]: 'frame_sampler' does not apply to method 'pinhole'")
             fields["frame_sampler"] = parse_frame_sampler(m["frame_sampler"], f"methods[{name}]")
         out.append({"name": name, "fields": fields, "kind": kind,
                     "interleave": R if R is not None else (HEADLESS_DEFAULT_R if kind == "interleaved" else 0)})
@@ -142,14 +160,85 @@ def crops_for(crops, ci, effect_name):
 
 
 def parse_baselines(cfg):
+    """``baselines:`` -> [{name, script, effects, need_gb, args, from_effect, from_reference,
+    color_from_method}].
+
+    Two kinds. With ``script`` (default: the name) the baseline is a renderer run in step
+    ``baseline``. With ``from_effect: E`` or ``from_reference: {checkpoint: n}`` nothing is run:
+    the test image is an image the reference step already produced (``script`` None):
+      from_effect E        the reference of effect E on the same camera (E8: E = pinhole, i.e.
+                           the 3DGS pinhole render, paired with the blurred references)
+      from_reference n     the reference's own n-sample checkpoint <ref>_n<n>.pfm (E8: the
+                           accumulation buffer with N = n; missing checkpoint = no row)
+    ``args`` are appended to the script's command line; ``color_from_method: M`` writes the
+    job field ``color_from`` = the GPS image of method M (largest frame count, variant of the
+    first ``variants`` entry) on the same camera / effect (postprocess_dof.py uses it as the
+    colour input instead of its own gsplat pinhole render)."""
     out = []
     for b in cfg.get("baselines") or []:
-        script = b.get("script", b["name"])
-        path = BASELINE_SCRIPTS.get(script, script if os.path.isabs(script) else os.path.join(ROOT, script))
-        out.append({"name": str(b["name"]), "script": path,
+        name = str(b["name"])
+        fe, fr = b.get("from_effect"), b.get("from_reference")
+        if fe is not None and fr is not None:
+            raise ValueError(f"baselines[{name}]: from_effect and from_reference are exclusive")
+        if (fe is not None or fr is not None) and (b.get("script") or b.get("args") or b.get("color_from_method")):
+            raise ValueError(f"baselines[{name}]: from_effect / from_reference take no script / args / color_from_method")
+        path = None
+        if fe is None and fr is None:
+            script = b.get("script", b["name"])
+            path = BASELINE_SCRIPTS.get(script, script if os.path.isabs(script) else os.path.join(ROOT, script))
+        ck = None
+        if fr is not None:
+            ck = int(fr["checkpoint"] if isinstance(fr, dict) else fr)
+        out.append({"name": name, "script": path,
                     "effects": list(b["effects"]) if b.get("effects") else None,
-                    "need_gb": float(b.get("need_gb", 8))})
+                    "need_gb": float(b.get("need_gb", 8)), "args": [str(x) for x in b.get("args") or []],
+                    "from_effect": None if fe is None else str(fe), "from_reference": ck,
+                    "color_from_method": b.get("color_from_method")})
     return out
+
+
+GSPLAT_TIME_MODES = ("pinhole", "accum", "dofgs")
+
+
+def parse_gsplat_time(cfg, gps):
+    """``gsplat_time:`` -> None or {rows: [{name, mode, samples, batch}], frames, warmup_frames,
+    supersampling_factor, need_gb, effects}. Frames / warm-up / SS default to the ``gps``
+    block so the gsplat rows use the GPS protocol of the same config."""
+    g = cfg.get("gsplat_time")
+    if not g:
+        return None
+    fr = gps["frames"] if not isinstance(gps["frames"], list) else max(gps["frames"])
+    out = {"frames": int(g.get("frames", fr)), "warmup_frames": int(g.get("warmup_frames", gps["warmup_frames"])),
+           "supersampling_factor": int(g.get("supersampling_factor", gps["supersampling_factor"])),
+           # resources.gsplat_gb (per scene via scenes[].resources) wins over gsplat_time.need_gb
+           "need_gb": float((cfg.get("resources") or {}).get("gsplat_gb", g.get("need_gb", 10))),
+           "effects": list(g["effects"]) if g.get("effects") else None,
+           "rows": []}
+    seen = set()
+    for r in g.get("rows") or []:
+        name, mode = str(r["name"]), r.get("mode", "pinhole")
+        if mode not in GSPLAT_TIME_MODES:
+            raise ValueError(f"gsplat_time.rows[{name}]: mode must be one of {GSPLAT_TIME_MODES}, got {mode!r}")
+        if name in seen or name == DEFAULT_METHOD:
+            raise ValueError(f"gsplat_time.rows: duplicate or reserved name {name!r}")
+        seen.add(name)
+        samples = int(r.get("samples", 1))
+        if mode == "accum" and samples < 1:
+            raise ValueError(f"gsplat_time.rows[{name}]: accum needs samples >= 1")
+        out["rows"].append({"name": name, "mode": mode, "samples": samples if mode == "accum" else 1,
+                            "batch": int(r.get("batch", 1))})
+    return out
+
+
+def scene_gaussian_count(model_path):
+    """Number of Gaussians from the PLY header (cheap); None if unreadable."""
+    try:
+        from ply_io import _parse_header, resolve_model_path
+        p = resolve_model_path(model_path) if os.path.isdir(model_path) else model_path
+        with open(p, "rb") as f:
+            return int(_parse_header(f)[1])
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def scene_tags(cfg):
@@ -170,8 +259,14 @@ def select_scene(cfg, tag=None):
         raise ValueError(f"unknown scene tag {tag!r} (have {scene_tags(cfg)})")
     out = copy.deepcopy(cfg)
     out.pop("scenes")
-    out["scene"] = dict(cfg.get("scene") or {}, **{k: v for k, v in sc.items() if k not in ("tag", "resources")})
-    out["resources"] = dict(cfg.get("resources") or {}, **(sc.get("resources") or {}))
+    # ``config:`` = top-level keys this scene replaces (E8: the quality part has its own
+    # cameras / frames / effects / baselines / crops); applied before the scene keys
+    for k, v in (sc.get("config") or {}).items():
+        if k in ("name", "scenes"):
+            raise ValueError(f"scenes[{tag}].config may not set {k!r}")
+        out[k] = copy.deepcopy(v)
+    out["scene"] = dict(out.get("scene") or {}, **{k: v for k, v in sc.items() if k not in ("tag", "resources", "config")})
+    out["resources"] = dict(out.get("resources") or {}, **(sc.get("resources") or {}))
     out["name"] = f"{cfg['name']}_{tag}"
     return out
 
@@ -370,6 +465,13 @@ def main(argv=None):
     frame_sampler = top_frame_sampler(cfg)
     crops = parse_crops(cfg)
     baselines = parse_baselines(cfg)
+    gtime = parse_gsplat_time(cfg, gps)
+    timing_rows = bool(cfg.get("timing_rows", False))
+    for b in baselines:
+        if b["from_effect"] and b["from_effect"] not in [e["name"] for e in effects]:
+            raise ValueError(f"baselines[{b['name']}]: from_effect {b['from_effect']!r} is not an effect of this config")
+        if b["color_from_method"] and b["color_from_method"] not in [m["name"] for m in (methods or [])]:
+            raise ValueError(f"baselines[{b['name']}]: color_from_method {b['color_from_method']!r} is not in methods")
     ref_from = a.reference_from.split(",") if a.reference_from else list(cfg.get("reference_from") or [])
 
     need_depth = any(("dof" in e) or ("motion" in e) for e in effects)
@@ -380,6 +482,9 @@ def main(argv=None):
 
     jobs_gps, jobs_ref, pairs, resolved = [], [], [], {}
     jobs_base = {b["name"]: [] for b in baselines}
+    jobs_time, timings = [], []
+    time_dir = os.path.join(run, "gsplat_time")
+    n_gauss = scene_gaussian_count(mp) if (gtime or timing_rows) else None
     gps_dir = os.path.join(run, "gps")
     ref_dir = os.path.join(run, "ref")
     seed = 0
@@ -417,7 +522,8 @@ def main(argv=None):
                               "scale_alpha_cutoff": bool(var.get("scale_alpha_cutoff", gps["scale_alpha_cutoff"])),
                               "save_depth": bool(gps["save_depth"]), "save_png": bool(gps["save_png"]),
                               "profile_stages": True}
-                        gj.update(copy.deepcopy(fields))
+                        if not (meth and meth["kind"] == "pinhole"):
+                            gj.update(copy.deepcopy(fields))
                         if frame_sampler is not None:
                             gj["frame_sampler"] = frame_sampler
                         if meth:
@@ -439,9 +545,11 @@ def main(argv=None):
                                          "method_kind": meth["kind"] if meth else "",
                                          "interleave": meth["interleave"] if meth else ""})
                         meta.update(num_rec)
+                        if n_gauss is not None:
+                            meta["n_gaussians"] = n_gauss
                         pair = {"test": os.path.join(gps_dir, gname + ".pfm"),
                                 "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
-                        if meth:
+                        if meth and meth["kind"] != "pinhole":
                             pair["expect"] = dict(meth["fields"])  # checked against the GPS JSON echo
                             if "frame_sampler" in gj:
                                 pair["expect"]["frame_sampler"] = gj["frame_sampler"]
@@ -452,19 +560,51 @@ def main(argv=None):
                 use = (eff["name"] in b["effects"]) if b["effects"] is not None else ("dof" in fields)
                 if not use:
                     continue
-                jobs_base[b["name"]].append(copy.deepcopy(rj))
+                if b["from_effect"] is not None:
+                    test = os.path.join(ref_dir, f"{name}_c{ci:03d}_{b['from_effect']}.pfm")
+                    frames_b, kind = 1, "from_effect"
+                elif b["from_reference"] is not None:
+                    test = os.path.join(ref_dir, f"{ref_name}_n{b['from_reference']}.pfm")
+                    frames_b, kind = b["from_reference"], "from_reference"
+                else:
+                    bj = copy.deepcopy(rj)
+                    if b["color_from_method"]:
+                        mm = b["color_from_method"]
+                        bj["color_from"] = os.path.join(
+                            gps_dir, f"{ref_name}_{variants[0]['name']}_{mm}_f{int(max(frames_list))}.pfm")
+                    jobs_base[b["name"]].append(bj)
+                    test = os.path.join(run, f"baseline_{b['name']}", ref_name + ".pfm")
+                    frames_b, kind = 1, "baseline"
                 meta = {"config": name, "camera": ci, "effect": eff["name"], "variant": "baseline",
-                        "frames": 1, "spp": 1}
+                        "frames": frames_b, "spp": frames_b}
                 if methods is not None:
-                    meta.update({"method": b["name"], "method_kind": "baseline", "interleave": ""})
+                    meta.update({"method": b["name"], "method_kind": kind, "interleave": ""})
                 else:
                     meta["variant"] = b["name"]
                 meta.update(num_rec)
-                pair = {"test": os.path.join(run, f"baseline_{b['name']}", ref_name + ".pfm"),
-                        "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
+                pair = {"test": test, "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
                 if pair_crops:
                     pair["crops"] = pair_crops
                 pairs.append(pair)
+            # gsplat timing rows (E8): one timing job per camera x effect x row
+            if gtime and (gtime["effects"] is None or eff["name"] in gtime["effects"]):
+                for row in gtime["rows"]:
+                    tname = f"{ref_name}_{row['name']}_time"
+                    tj = copy.deepcopy(rj)
+                    tj.pop("reference", None)
+                    tj.update({"name": tname, "seed": len(jobs_time) + 1,
+                               "timer": {"mode": row["mode"], "samples": row["samples"], "batch": row["batch"],
+                                         "frames": gtime["frames"], "warmup_frames": gtime["warmup_frames"],
+                                         "supersampling_factor": gtime["supersampling_factor"]}})
+                    jobs_time.append(tj)
+                    meta = {"config": name, "camera": ci, "effect": eff["name"], "variant": "timing",
+                            "frames": gtime["frames"], "spp": "", "method": row["name"],
+                            "method_kind": f"gsplat_{row['mode']}", "interleave": "",
+                            "timer_samples": row["samples"]}
+                    if n_gauss is not None:
+                        meta["n_gaussians"] = n_gauss
+                    meta.update(num_rec)
+                    timings.append({"json": os.path.join(time_dir, tname + ".json"), "meta": meta})
 
     scene_block = {"model_path": mp, "camera_path": cam_path, "width": width,
                    "samples_per_pixel": int(gps["samples_per_pixel"])}
@@ -474,13 +614,16 @@ def main(argv=None):
         json.dump({"scene": scene_block, "jobs": jobs_ref}, f, indent=1)
     man_baselines = []
     for b in baselines:
-        if not jobs_base[b["name"]]:
+        if b["script"] is None or not jobs_base[b["name"]]:
             continue
         jp = os.path.join(run, f"jobs_baseline_{b['name']}.json")
         with open(jp, "w") as f:
             json.dump({"scene": scene_block, "jobs": jobs_base[b["name"]]}, f, indent=1)
-        man_baselines.append({"name": b["name"], "script": b["script"], "jobs": jp, "need_gb": b["need_gb"],
-                              "out_dir": os.path.join(run, f"baseline_{b['name']}")})
+        mb = {"name": b["name"], "script": b["script"], "jobs": jp, "need_gb": b["need_gb"],
+              "out_dir": os.path.join(run, f"baseline_{b['name']}")}
+        if b["args"]:
+            mb["args"] = b["args"]
+        man_baselines.append(mb)
     man = {"config": os.path.abspath(a.config), "gps_dir": gps_dir, "ref_dir": ref_dir,
            "scene": scene_block, "pairs": pairs}
     if methods is not None:
@@ -489,6 +632,16 @@ def main(argv=None):
         man["frame_sampler"] = frame_sampler
     if man_baselines:
         man["baselines"] = man_baselines
+    if jobs_time:
+        jp = os.path.join(run, "jobs_gsplat_time.json")
+        with open(jp, "w") as f:
+            json.dump({"scene": scene_block, "jobs": jobs_time}, f, indent=1)
+        man["gsplat_time"] = {"jobs": jp, "out_dir": time_dir, "need_gb": gtime["need_gb"]}
+        man["timings"] = timings
+    if timing_rows:
+        man["timing_rows"] = True
+    if n_gauss is not None:
+        man["n_gaussians"] = n_gauss
     if ref_from:
         man["reference_from"] = ref_from
     with open(os.path.join(run, "manifest.json"), "w") as f:
@@ -497,7 +650,8 @@ def main(argv=None):
         json.dump(resolved, f, indent=1)
     nb = sum(len(v) for v in jobs_base.values())
     print(f"{len(jobs_gps)} GPS jobs, {len(jobs_ref)} reference jobs"
-          + (f", {nb} baseline jobs" if nb else "") + f" -> {run}")
+          + (f", {nb} baseline jobs" if nb else "") + (f", {len(jobs_time)} gsplat timing jobs" if jobs_time else "")
+          + f" -> {run}")
     if ref_from:
         reuse_references(run, ref_from)
     return run
