@@ -15,6 +15,13 @@
 
 ---
 
+## 2026-10-26（夜，方案侧）— E0/E1/E2 结论与 patch 0008 任务
+
+- E0 通过（采样方式一致、多种子平均后 −0.07/−0.01 dB）；E1 画质通过（R=2 64 帧 35.7–36.3 dB，与模糊无关），速度不通过：patch 0007 把交错模板内联进同一 kernel，寄存器 51→152，针孔本身回退 65–70%。
+- 决定（`docs/daily/2026-10-26.md` §25）：默认 R=2；帧间改低差异序列；**patch 0008** 按模式拆 kernel + 重排 R² 循环（类判定先行、常量内存样本），新判据针孔回退 ≤3%、R=2 ≤1.3×；E3 立即跑，E4 等 0008。
+
+---
+
 ## 2026-10-26（晚）— 方案 v2 实现合入 main（patch 0007 + T3b + 评估管线），等待 GPU
 
 三个并行分支（dof-kernel / dof-proto / dof-eval）无冲突合入。合并树上全部 CPU 验证通过：7 个 patch 在干净树上 `git am` 成功；clang 语法检查 29/29；`tests/test_camera_effects_parity.py --require-twin` 全部通过（splitmix64 流 C++ 与 Python 逐位一致，样本误差 4e-9，快门置换一致，每个 xy 期望接受候选 1.0007）；`tests/test_interleave_proto.py` 11/11；`tests/test_pipeline_cpu.py`、`tests/test_reference_cpu.py`、`prototype/test_gps_proto.py` 通过。

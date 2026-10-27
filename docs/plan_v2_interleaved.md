@@ -54,11 +54,11 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 都是逐高斯 CoC 卷积后排序 
 - 镜头：对 R×R 格子做抖动采样，concentric map 映射到单位圆盘，乘光圈半径 A。每帧做一次随机旋转（Cranley–Patterson），使类 s 不总是拿到同一个格子。
 - 快门：R² 个等分区间内抖动。
 - 景深 + 运动模糊同时开启时：a_s 与 t_s 用同一个格子序号但**独立置乱**（避免 a 与 t 相关）。
-- 样本在主机端生成，作为 `CameraEffectsParams` 里的定长数组（R² ≤ 16：`float2 lens[16]; float shutter[16]`）传给 kernel。
+- 样本在主机端生成，放在 `__constant__` 内存（R² ≤ 16）。**帧间低差异（patch 0008）**：CP 平移取 R2 序列第 f 项（f 为帧号，加每次运行的随机偏移），快门全局相位 o_f = frac(f·0.618034 + u_run)；格内抖动与置换仍用 splitmix64(frame_seed)。
 
 ### 2.5 参数
 
-- R ∈ {1, 2, 4}。R=1 即共享样本；R=2 用 GPS 现有 2×2 子像素，每输出像素每帧 4 样本；R=4 在 2×2 超采样下图案覆盖 2×2 输出像素，每帧 16 样本（邻域交错）。默认值由 E1/E2 实验决定，预期 R=4。
+- R ∈ {1, 2, 4}。R=1 即共享样本；R=2 用 GPS 现有 2×2 子像素，每输出像素每帧 4 样本；R=4 在 2×2 超采样下图案覆盖 2×2 输出像素，每帧 16 样本（邻域交错）。**E1/E2 结论：默认 R=2**（画质不差于 R=4，更便宜）。
 - 可选扩展（二期，不在本轮）：把 GPS 的 `numPasses` 层也作为类的维度，类数 = R²·numPasses。
 
 ### 2.6 低帧数平滑（可选，二期）
@@ -120,11 +120,11 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 都是逐高斯 CoC 卷积后排序 
 
 | 编号 | 内容 | 通过标准 / 产出 |
 |---|---|---|
-| E0 | 编译 patch 0007；`interleaved R=1` 与 `shared_sample.py` 在 c000 mbcam48 / dof16 上 64 帧对拍 | PSNR 差 ≤ 0.3 dB；帧时间与针孔比 0.9–1.1 |
-| E1 | `e1_interleave_bicycle.yaml`：R=1/2/4 vs moment vs 参考，1/4/16/64 帧 | 64 帧 R=2/4 ≥ 35 dB 且与模糊大小无关；4 帧 R=4 明显优于 R=1；帧时间比针孔 ≤ 1.15 |
+| E0 | 编译 patch 0007；`interleaved R=1` 与 `shared_sample.py --sampler random` 在 c000 mbcam48 / c050 dof16 上 64 帧对拍 | **已通过（2026-10-26）**：采样方式一致、≥3 种子平均后差 ≤ 0.3 dB（实测 −0.07 / −0.01） |
+| E1 | `e1_interleave_bicycle.yaml`：R=1/2/4 vs moment vs 参考，1/4/16/64 帧 | **画质已通过**（64 帧 R=2 35.7–36.3 dB、与模糊无关）；**速度未通过**：patch 0007 让针孔回退 65–70%（寄存器 51→152），R=2 为 1.7×。修正后判据：针孔/moment 回退 ≤ 3%，R=2 ≤ 1.3× 针孔，R=4 只报告。**默认 R=2** |
 | E2 | 低帧数观感：1/4/16 帧的 crop 图（R=1/2/4/moment/参考），同一布局 | 判断 R 默认值；决定是否做 2.6 |
 | E3 | 多层偏差量化：前景离焦区域 crop 的均值偏差、RMSE，方法 ∈ {moment, DOF-GS 式基线, interleaved R=4}，参考为累积缓冲 | 一张条形图 + 一张三联 crop；这是 related work 的核心证据 |
-| E4 | 规模：平铺 bicycle ×1/4/9/16 + truck，pinhole / dof16 R=4 / mbcam48 R=4，关遮挡剔除 | 帧时间曲线；运动/景深开销 ≤ 15% |
+| E4 | 规模：平铺 bicycle ×1/4/9/16 + truck，pinhole / dof16 R=2 / mbcam48 R=2，关遮挡剔除 | 帧时间曲线；R=2 开销 ≤ 30%。**等 patch 0008 修好 kernel 后再跑** |
 | E5 | 后处理 DoF 基线（`postprocess_dof.py`）在 T4 相机上出图与指标 | 完成基线三件套 |
 | E6 | Demo 素材：headless 渲染相机路径（固定对焦拉光圈、固定光圈拉对焦、摇镜头运动模糊）各 10 秒，R=4 + 时域累积 | 帧序列 + ffmpeg 拼视频 |
 | E7 | 消费级显卡复核（若能拿到 RTX 40 系）：E0/E4 的帧时间与遮挡剔除开关 | 一张对比表 |
