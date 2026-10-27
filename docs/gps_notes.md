@@ -101,7 +101,99 @@ them; QN3 overestimates P(k ≥ 1) for λ ≲ 0.5).
 | `core/menu.cpp`, `main.cu`, `core/rendering/render_server.*` | GUI tab, right-click focus (`pick_view_depth`), shutter-open pose, object animation |
 | `dof/headless_main.cu`, `dof/headless_stubs.cpp` (new), `CMakeLists.txt`, `config.h` | headless batch renderer, build options |
 | `core/gaussians/gaussian_types.cuh` | Linux fix (`sinf/cosf`) |
+| **0007** `dof/camera_effects.cuh` | `interleaved`, `interleave_R`; `lens[16]`, `shutter[16]`, `lens_absmax` in the params; host `make_samples` (splitmix64); `class_of`, `shifted_mean`, `tile_bounds`, `interleaved_union_box` |
+| **0007** `gaussian_point_splatting.cu` | interleaved branch of `loadAndTransformGaussian` (pinhole footprint, p_open / depth_open, union bounds); `splatGaussianPointInterleaved<R, MOTION>`; per-frame `make_samples`; BVH culling also off under interleaved DoF |
+| **0007** `parse_args.cuh`, `core/menu.cpp`, `dof/headless_main.cu` | `--interleave R`, `--no-interleave`; method radio + R combo; job `method` / `interleave`, report fields, occlusion-culling default |
 
 Untouched: point sampling code path itself (`Random::*`), work distribution
-(`core/random/workload/*`), culling (`core/rendering/occlusion/*`), temporal
+(`core/random/workload/*`), culling (`core/rendering/occlusion/*`; only the decision
+*whether* to run BVH culling lives in `gaussian_point_splatting.cu`), temporal
 accumulation (`post_processing_kernels.cuh`), loaders.
+
+## Patch 0007 (interleaved sampling): what the code dictated
+
+Read in `build/gps` with patches 0001–0006 applied, before writing 0007.
+
+### The splat loop
+
+* Each thread of `splatGaussianPointsKernel` handles **one** point (`num_points = 1`) of
+  one Gaussian and recomputes the whole footprint with `loadAndTransformGaussian`. Its
+  inner loop draws `numPasses * K` standard-normal pairs (K = ss² · `POINTS_PER_KERNEL`
+  with `reduce_point_count`, else 1); pair p goes to pass layer `p / K`. The immediate-
+  splat path of the preprocess kernel (`ENABLE_IMMEDIATE_SPLATTING`, commented out in
+  `config.h` by default) calls the same
+  `splatGaussianPoint` with `num_points` > 1, so every change has to go through that one
+  function and its two callers.
+* `Random::correctedBoxMuller(u0, u1, opacity)` depends on the opacity, so the
+  interleaved path must sample with the **pinhole** α (v1 samples with α_b). With pinhole
+  α the xy distribution is the same for every class, which is what makes one xy usable for
+  all R² candidates.
+* Per sample: `pixel = floor(mean + L·xy)`, rejection against the tile-aligned bounds,
+  then `opacity · G(mean − pixel)` (G at the pixel's integer corner) against 1/255, then a
+  non-atomic read `imageBuffer[index] <= depth_bits` as an early out before the 64-bit
+  `atomicMin` on `(depth28 << 36) | rgb36`. The depth is the Gaussian's mean depth, so
+  under motion each class needs its own depth word (computed only for accepted candidates).
+* `CameraEffectsParams` is passed **by value** as a kernel parameter (≈ 360 bytes after
+  0007, far below the 4 KB limit). Indexing `lens[s]` with a runtime `s` would make nvcc
+  copy the parameter struct to local memory per thread; the class loop is therefore a
+  template on R (and on MOTION) and fully unrolled, so all indices are compile-time
+  constants. R = 1 hoists mean, bounds and depth out of the sample loop.
+
+### Bounds
+
+* `compute2DGaussianBounds3DGS`: extent `ceil(3·sqrt(Σ_xx))`, `ceil(3·sqrt(Σ_yy))` (no
+  eigen-decomposition), box rounded **out** to 16-px tiles, then tile indices clipped to
+  `[0, ceil(W/16)]` — so the upper bound can exceed `up_width` by up to 15 px; those writes
+  land in the Morton padding and the resolve never reads them. 0007's `tile_bounds`
+  reproduces this rounding for an arbitrary box; with the box `mean ± ext` it is identical,
+  which makes R = 1 with a zero lens bit-identical to pinhole GPS.
+* The bounds returned by `loadAndTransformGaussian` serve two purposes: frustum / occlusion
+  culling in preprocessing and rejection in the splat loop. Under interleaving they are the
+  union over classes (culling only); the splat loop recomputes per-class bounds around μ_s.
+* `-use_fast_math` is on for CUDA (CMakeLists.txt), so 1/z and the lerps are approximate;
+  the union box has 1 px slack. The host self-check verifies containment of every class's
+  bounds in the union (0 / 22 670 violations).
+
+### posToMemory, numPasses, the class pattern
+
+* `posToMemory(x, y, p, numPasses, W, H)` with `MORTON_ORDER_IMAGE_BUFFER`: 64×64 tiles,
+  Morton order inside a tile, and the pass index innermost
+  (`(tile · 4096 + morton) · numPasses + p`); the buffer is padded to whole 64-px tiles.
+  The class pattern (period R ≤ 4) divides the tile size, so every tile sees the same
+  pattern; nothing in the memory layout depends on the class.
+* `numPasses` = `render_pass_count` (`--samples-per-pixel`); the resolve averages
+  ss² · numPasses words per output pixel. Classes are defined on (x, y) of the
+  supersampled buffer only, so all pass layers of a sub-pixel share one lens/shutter
+  sample. Making the pass a class dimension (R²·numPasses classes) is plan v2 Sec. 2.5's
+  optional extension; it would need the pass index inside the candidate test.
+* The render buffer's row 0 is the **bottom** (pixel_mean = (ndc·0.5 + 0.5)·(W, H), NDC y
+  up), while the reference's lens offsets are in OpenCV camera axes (y down): the kernel
+  uses (a_x, −a_y). The GL view is `scale(1, −1, −1) · view`, so GL x = OpenCV x and the
+  clip-space w of the GL perspective is the positive view depth — 0007 reads the
+  shutter-open depth as `(vp_open · x).w`. The headless principal-point offset only adds
+  to rows 0/1 of the projection, so w is unaffected.
+
+### Seeds
+
+* GPS seeds its kernels with `4 · settings.frame` (+2 for the second culling pass, +1 for
+  the splat kernel). `make_samples` uses its own splitmix64 stream seeded with
+  `settings.frame` (uint32), so the lens/shutter samples are independent of GPS's point
+  sampling. The headless runner writes the per-frame seeds into the report
+  (`frame_seeds`), which lets `prototype/interleave.py` replay the exact samples.
+
+### Culling decisions
+
+* **BVH (hierarchical) culling** tests node AABBs against `settings.d_frustumPlanes` of
+  the centre camera (`aabb_outside_frustum`) and optionally a projected-AABB occlusion
+  test. The union of the sheared lens frusta is not a frustum: each side plane pivots about
+  its edge on the focus plane, the gap to the centre frustum is |a|·|1 − z/z_f| and grows
+  without bound behind the focus plane, so no fixed outward offset of the planes is
+  conservative. 0007 therefore **bypasses BVH culling under interleaved DoF** (as it
+  already did under any motion blur); v1 keeps its old behaviour (border loss ≤ c_max).
+  The headless report's `hierarchical_culling` shows the effective value.
+* **Occlusion culling**: unchanged code; headless jobs that do not set
+  `occlusion_culling` now default to off when the job has DoF or motion blur (before
+  0007 the default was always on and the eval configs set it explicitly).
+* The per-Gaussian near-plane / NDC-z test still uses the shutter-close camera. A lens
+  offset moves the camera within its own x/y plane, so view depth — and this test — is the
+  same for every class. The shutter-open depth is clamped to the same 0.2 near limit.
