@@ -1,0 +1,50 @@
+# E3 (docs/plan_v2_interleaved.md Sec. 1 and 5): multi-layer opacity bias of per-Gaussian blur.
+# Methods: v1 moment matching (GPS), interleaved R=4 (GPS), and the DOF-GS-style per-Gaussian
+# CoC in a sorted rasteriser (eval/baselines/dofgs_gsplat.py, DoF only: it has no motion model).
+# Reference = accumulation buffer (reference/render_reference.py), reused from T4 / mb_ablation.
+# Output: metrics_crops.csv / summary.md crop table (signed bias, RMSE, PSNR, luminance bias in
+# the defocused-foreground crops) -> plots.py crops (bar chart), ghosting_grid.py (triptych).
+#   python eval/run_eval.py eval/configs/e3_multilayer_bias.yaml \
+#       --reference-from <t4 run>,<mb_ablation run>
+#
+# Crops: output pixels of the 1920x1276 frame, [x0, y0, x1, y1), top-down rows. Picked from
+# results/week1/figs/t4_c0{00,50}_dof16_gps_ref_diff.jpg, three 640x425 panels = the frame
+# downscaled 3x (1920/640 = 3, 1276/425 = 3.0), so frame coords = 3 x panel coords:
+#   c050 backrest      panel x 130-540, y 300-420: the defocused bench backrest in front of the
+#                      tree trunks (GPS opaque grey, reference see-through; blue in the diff)
+#   c050 white_object  panel x 290-480, y 265-335: the white object on the bench that GPS turns
+#                      into a solid white blob (red in the diff)
+#   c000 bike_frame    panel x 200-420, y 80-245: bicycle frame + handlebar + seat (z ~ 4.3 in
+#                      front of z_f = 5.21); GPS keeps a solid core with a halo (red outline)
+# c100 has no crop yet (no figure); full-frame metrics only. Refine on the server against the
+# actual PFMs (python eval/metrics.py --ref R --test T --crop x0,y0,x1,y1) if needed.
+name: e3_multilayer_bias
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: [0, 50, 100]
+resources: {gps_gb: 10, ref_gb: 8}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [1, 4, 16, 64]
+  warmup_frames: 4
+  occlusion_culling: false
+  hierarchical_culling: true
+reference: {samples: 256, checkpoints: [32, 64, 128, 256]}
+reference_from: [runs/t4_dof_bicycle, runs/mb_ablation_bicycle]
+effects:
+  - name: dof16                                      # = t4_dof_bicycle dof16
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: mbcam48                                    # = mb_ablation_bicycle mbcam48
+    motion: {camera_shift_px: 48}
+    reference_samples: 128
+methods:
+  - {name: moment, method: moment}
+  - {name: r4, method: interleaved, interleave: 4}
+baselines:
+  - {name: dofgs, script: dofgs_gsplat, effects: [dof16]}
+crops:
+  - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}
+  - {name: white_object, camera: 50, rect: [870, 795, 1440, 1005]}
+  - {name: bike_frame, camera: 0, rect: [600, 240, 1260, 735]}
+variants:
+  - {name: ours}

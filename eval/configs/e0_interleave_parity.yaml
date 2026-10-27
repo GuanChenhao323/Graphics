@@ -1,0 +1,37 @@
+# E0 (docs/plan_v2_interleaved.md Sec. 5): interleaved R=1 inside the kernel (patch 0007) must
+# reproduce the shared-sample estimator of eval/tools/shared_sample.py (frame_cameras, plain GPS):
+#   PSNR(R=1, 64 frames) - PSNR(shared_sample, 64 frames) within +-0.3 dB, both vs the same reference;
+#   frame time of R=1 / pinhole in 0.9-1.1.
+# Same cases as the shared-sample ghosting figures (results/shared_sample/ghosting_*.jpg):
+# c050 dof16 (t4_dof_bicycle) and c000 mbcam48 (mb_ablation_bicycle), with their definitions
+# copied verbatim so that the references are reused (reference_from) instead of re-rendered.
+# Culling as in shared_sample.py (occlusion and BVH culling off, 2x2 SS).
+#   python eval/run_eval.py eval/configs/e0_interleave_parity.yaml \
+#       --reference-from <t4 run>,<mb_ablation run>
+#   python eval/tools/compare_e0.py runs/e0_interleave_parity --out results/e0
+name: e0_interleave_parity
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: [0, 50]
+resources: {gps_gb: 10, ref_gb: 8}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [64]
+  warmup_frames: 4
+  occlusion_culling: false
+  hierarchical_culling: false
+reference: {samples: 256, checkpoints: [32, 64, 128, 256]}
+reference_from: [runs/t4_dof_bicycle, runs/mb_ablation_bicycle]
+effects:
+  - {name: pinhole}                                  # frame-time denominator (t4 pinhole refs)
+  - name: dof16                                      # = t4_dof_bicycle dof16
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+    cameras: [50]
+  - name: mbcam48                                    # = mb_ablation_bicycle mbcam48
+    motion: {camera_shift_px: 48}
+    reference_samples: 128
+    cameras: [0]
+methods:
+  - {name: r1, method: interleaved, interleave: 1}
+variants:
+  - {name: ours}

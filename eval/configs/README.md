@@ -12,6 +12,15 @@ reference renderer plus a manifest pairing every GPS image with its reference.
 | `mb_bicycle.yaml` | camera and object motion blur, and DoF + motion | all |
 | `ablation_bicycle.yaml` | scaled vs fixed cutoff, occlusion culling, CoC clamp, K=1, 1x1 SS | all |
 | `scaling_*.yaml` | frame time vs scene size (truck ... Jastrzebia Gora) | `gps` |
+| `mb_ablation_bicycle.yaml` | camera/object motion blur + GPS ablations (v1 kernel) | all |
+| `e0_interleave_parity.yaml` | plan v2 E0: interleaved R=1 vs `eval/tools/shared_sample.py` (c050 dof16, c000 mbcam48, 64 frames); then `eval/tools/compare_e0.py` (+-0.3 dB) | all (refs reused) |
+| `e1_interleave_bicycle.yaml` | plan v2 E1: dof4/8/16, mbcam16/48, mbobj32 x {R=1, 2, 4, moment} x 1/4/16/64 frames, 3 cameras; also the source of the E2 grids (`eval/tools/ghosting_grid.py`) | all (refs reused) |
+| `e3_multilayer_bias.yaml` | plan v2 E3: foreground-crop bias of moment / R=4 / DOF-GS-style baseline (dof16, mbcam48, T4 cameras) | all + `baseline` (refs reused) |
+| `e4_scaling_v2.yaml` | plan v2 E4: pinhole / dof16 / mbcam48 with R=4 (and moment) over bicycle_dc_x1/4/9/16 + truck, occlusion culling off (`scenes:`) | `jobs,gps` |
+
+The E0/E1/E3 effect definitions are copied verbatim from `t4_dof_bicycle.yaml` and
+`mb_ablation_bicycle.yaml`, so with `reference_from` (or `run_eval.py --reference-from`)
+no reference is re-rendered. Server command sequences: `scripts/run_e0_e1.sh`, `scripts/run_e3_e4.sh`.
 
 ## Schema (abridged)
 
