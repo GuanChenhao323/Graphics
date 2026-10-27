@@ -344,6 +344,28 @@ values out of registers (constant-bank operands, explicit fmaf that cannot be ho
 run-time class index in the accept loop) and gives every mode its own kernel; see
 `docs/gps_notes.md`, "Patch 0008".
 
+**Warp compaction does not change the estimator (patch 0009).** A frame is a deterministic
+function of the random inputs: the Poisson counts drawn in preprocessing, and each splat thread's
+pcg2d stream (seeded by its point index and the frame seed). Given those, the frame depends only on
+the *set* of accepted candidates (i, xy, s) that pass the tests of Sec. 11.2 and on their words
+(pixel, pass, depth | colour). Patch 0009 leaves all of this alone:
+- the counts, the seeds and each thread's draw order are untouched;
+- the class test is the same;
+- the consumer lane recomputes q_s, μ_s, the bounds, α, the 1/255 test and the depth from
+  bit-identical inputs (q₀ arrives by shuffle, the Gaussian's constants as raw 32-bit words).
+
+What changes is which lane executes a candidate and when. That only reorders the writes to the
+image buffer, and the combine is order-independent: `atomicMin` (and the integer CAS of
+`atomicAddColor`) is commutative, associative and idempotent, and the early-out read only skips
+writes that could not lower the stored word. So for every realisation of the random inputs the
+compacted frame equals the patch-0008 frame bit for bit. A fortiori its expectation is unchanged,
+and so are the class-by-class unbiasedness of Sec. 11.3 and the expected number of splats of this
+section. The host emulation (`tests/cpp/test_camera_effects.cpp compaction`) checks that the multisets
+of (lane, draw, class, pixel, pass, depth | colour) agree. This contrasts with the diagnostic "first
+hit only" variant: it drops the second and later accepted classes of an xy, so lower-numbered
+classes systematically keep their candidates and higher-numbered ones lose theirs. That changes the
+set, and with it the per-class point process, so it is biased.
+
 ### 11.5 The one approximation: covariance and colour of the centre camera
 
 Moving the camera by a changes the perspective Jacobian at the Gaussian by a relative
