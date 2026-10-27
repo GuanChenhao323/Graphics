@@ -321,7 +321,7 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
     frame_seed0 + f) for its lens samples.
     """
     from dof_footprint import blur_footprint
-    from interleave import class_of, make_samples_batch, shifted_mean
+    from interleave import clamp_R, class_of, make_samples_batch, shifted_mean
 
     if mode not in MODES:
         raise ValueError(mode)
@@ -329,6 +329,8 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
         mode, R = "interleaved", 1
     if mode == "ours":
         mode = "moment"
+    if mode == "interleaved":
+        R = clamp_R(R)                     # 1, 2 or 4, as in make_samples
     cam = cam or LensCamera()
     rng = np.random.default_rng(seed)
     npix = width * height

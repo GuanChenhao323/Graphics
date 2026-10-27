@@ -18,15 +18,15 @@ sys.path.insert(0, os.path.join(ROOT, "reference"))
 from cameras import PinholeCamera, lens_camera  # noqa: E402
 from gps_proto import LensCamera, Splat, render_frames  # noqa: E402
 from interleave import (  # noqa: E402
-    PCG32,
     SplitMix64,
+    clamp_R,
     class_of,
     make_samples,
     make_samples_batch,
     shifted_mean,
 )
 
-SEEDS = [0, 1, 7, 12345, 2 ** 40 + 3, 2 ** 64 - 1]
+SEEDS = [0, 1, 7, 12345, 2 ** 31 + 5, 2 ** 32 - 1, 2 ** 40 + 3]
 
 
 def _inverse_concentric(x, y):
@@ -52,30 +52,43 @@ def _inverse_concentric(x, y):
 
 
 def test_known_answer_vectors():
-    assert SplitMix64(0).next() == 0xE220A8397B1DCDAF
-    p = PCG32.__new__(PCG32)
-    p.state, p.inc = 0, (54 << 1) | 1
-    p._step()
-    p.state = (p.state + 42) & ((1 << 64) - 1)
-    p._step()
-    assert [p.next_u32() for _ in range(6)] == [
-        0xA15C02B7, 0x7B47F409, 0xBA1D3330, 0x83D2F293, 0xBFA4784B, 0xCBED606E]
+    sm = SplitMix64(0)
+    assert sm.next() == 0xE220A8397B1DCDAF
+    assert SplitMix64(2 ** 32 + 7).state == 7               # frame_seed is truncated to 32 bits
+    u = SplitMix64(0).uniform()
+    assert u == (0xE220A8397B1DCDAF >> 11) * 2.0 ** -53
+    l0, t0 = make_samples(4, 0.3, 5)
+    l1, t1 = make_samples(4, 0.3, 2 ** 32 + 5)
+    assert np.array_equal(l0, l1) and np.array_equal(t0, t1)
+
+
+def test_R_clamp_and_dtypes():
+    assert [clamp_R(r) for r in (-1, 0, 1, 2, 3, 4, 5, 16)] == [1, 1, 1, 2, 2, 4, 4, 4]
+    lens, t = make_samples(3, 1.0, 9)
+    assert lens.shape == (4, 2) and t.shape == (4,)
+    assert lens.dtype == np.float32 and t.dtype == np.float32
+    lens0, t0 = make_samples(4, 0.0, 9)                    # aperture 0 still draws the full sequence
+    assert np.all(lens0 == 0) and np.array_equal(t0, make_samples(4, 1.0, 9)[1])
 
 
 def test_lens_stratified_one_per_cell_inside_disc():
-    for R in (1, 2, 3, 4):
+    for R in (1, 2, 4):
         for seed in SEEDS:
             A = 0.37
             lens, _ = make_samples(R, A, seed)
             assert lens.shape == (R * R, 2)
-            assert np.all(np.hypot(lens[:, 0], lens[:, 1]) <= A * (1 + 1e-12))
-            rng = PCG32(seed)                       # the Cranley-Patterson shift = first two U()
+            r = np.hypot(lens[:, 0].astype(np.float64), lens[:, 1].astype(np.float64))
+            assert np.all(r <= A * (1 + 1e-6))
+            rng = SplitMix64(seed)                  # the Cranley-Patterson shift = first two uniform()
             sx, sy = rng.uniform(), rng.uniform()
             for k in range(R * R):
-                u, v = _inverse_concentric(lens[k, 0] / A, lens[k, 1] / A)
-                i = int(math.floor(((u - sx) % 1.0) * R + 1e-9)) % R
-                j = int(math.floor(((v - sy) % 1.0) * R + 1e-9)) % R
-                assert (i, j) == (k % R, k // R), (R, seed, k, i, j)
+                u, v = _inverse_concentric(float(lens[k, 0]) / A, float(lens[k, 1]) / A)
+                fu = ((u - sx) % 1.0) * R
+                fv = ((v - sy) % 1.0) * R
+                # float32 storage: allow a sample within 1e-5 of a cell edge to fall either side
+                ok_i = any(int(math.floor(fu + e)) % R == k % R for e in (-1e-5, 0, 1e-5))
+                ok_j = any(int(math.floor(fv + e)) % R == k // R for e in (-1e-5, 0, 1e-5))
+                assert ok_i and ok_j, (R, seed, k, fu, fv)
 
 
 def test_shutter_one_per_interval_and_permuted():
@@ -85,15 +98,18 @@ def test_shutter_one_per_interval_and_permuted():
         for seed in SEEDS + list(range(100, 140)):
             _, t = make_samples(R, 1.0, seed)
             assert t.shape == (n,)
-            assert np.all((t >= 0) & (t < 1))
-            assert sorted(np.floor(t * n).astype(int).tolist()) == list(range(n))
+            t = t.astype(np.float64)
+            assert np.all((t >= 0) & (t <= 1))
+            cells = np.minimum(np.floor(t * n), n - 1).astype(int)
+            assert sorted(cells.tolist()) == list(range(n))
             if R == 4:
-                perms.add(tuple(np.floor(t * n).astype(int)))
+                perms.add(tuple(cells))
     assert len(perms) > 40                          # a fresh permutation per frame
 
 
 def test_lens_and_shutter_uncorrelated_marginally_uniform():
     lens, t = make_samples_batch(4, 1.0, np.arange(4000, dtype=np.uint64))
+    lens, t = lens.astype(np.float64), t.astype(np.float64)
     r2 = (lens ** 2).sum(-1)
     for s in (0, 5, 15):                            # every class is uniform on the disc
         assert abs(r2[:, s].mean() - 0.5) < 0.02
@@ -105,7 +121,7 @@ def test_lens_and_shutter_uncorrelated_marginally_uniform():
 
 def test_scalar_and_batch_bit_identical():
     seeds = np.array(SEEDS, dtype=np.uint64)
-    for R in (1, 2, 4):
+    for R in (1, 2, 3, 4):
         L, T = make_samples_batch(R, 0.05, seeds)
         for f, sd in enumerate(SEEDS):
             l1, t1 = make_samples(R, 0.05, sd)

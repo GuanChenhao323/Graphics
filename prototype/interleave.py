@@ -2,80 +2,67 @@
 
 Python twin of the host/device helpers of patch 0007
 (``make_samples``, ``class_of``, ``shifted_mean`` in gps/src/dof/camera_effects.cuh).
-The C++ host code must reproduce ``make_samples`` exactly; the algorithm is
-specified here precisely enough to be re-implemented line by line.
+This module follows the algorithm finalised with the kernel side; the C++ host code
+and this file must agree bit-for-bit (tests/test_camera_effects_parity.py).
 
-All integer arithmetic is unsigned and wraps modulo 2^64 (u64) or 2^32 (u32).
+All integer arithmetic is unsigned 64-bit and wraps modulo 2^64.
 
-1. splitmix64 (Steele, Lea, Flood 2014), stateful::
+1. PRNG: splitmix64 (Steele, Lea, Flood 2014)::
 
-       GOLDEN = 0x9E3779B97F4A7C15
-       next(x):  x = x + GOLDEN                      (u64, x is the state)
-                 z = x
+       state = uint64(uint32(frame_seed))            frame_seed truncated to 32 bits, zero-extended
+       next():   state = state + 0x9E3779B97F4A7C15
+                 z = state
                  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
                  z = (z ^ (z >> 27)) * 0x94D049BB133111EB
                  return z ^ (z >> 31)
+       uniform() = (next() >> 11) * 2^-53            double in [0, 1), exact
 
-2. PCG32 (O'Neill, pcg32_srandom_r / pcg32_random_r, XSH-RR 64/32)::
+   Known answer: state 0 -> first next() = 0xE220A8397B1DCDAF.
 
-       x = frame_seed (u64)                          splitmix state
-       initstate = splitmix64.next(x)                first output
-       initseq   = splitmix64.next(x)                second output
-       state = 0;  inc = (initseq << 1) | 1          (u64)
-       step();  state = state + initstate;  step()
-       step():   state = state * 6364136223846793005 + inc
-       next_u32():
-             old = state;  step()
-             xorshifted = u32(((old >> 18) ^ old) >> 27)
-             rot = u32(old >> 59)
-             return u32((xorshifted >> rot) | (xorshifted << ((32 - rot) & 31)))
-       U():  (next_u32() >> 8) * 2^-24               in [0, 1); exact in float32
+2. make_samples(R, aperture, frame_seed):
+       R = 4 if R >= 4 else (2 if R >= 2 else 1);  n = R*R
+       (the full sequence below is always drawn, also when aperture == 0)
+       sx = uniform(); sy = uniform()                one Cranley-Patterson shift per frame
+       for s in 0 .. n-1:
+           i = s % R; j = s // R
+           jx = uniform(); jy = uniform()
+           ux = frac((i + jx) / R + sx);  uy = frac((j + jy) / R + sy)     frac(v) = v - floor(v)
+           (dx, dy) = concentric(ux, uy)
+           lens[s] = (float32(A * dx), float32(A * dy))
+       with A = double(float32(aperture)) (the kernel stores the aperture as a float)
+       for k in 0 .. n-1:  tt[k] = (k + uniform()) / n                     jittered shutter strata
+       for k in n-1 down to 1:                                             Fisher-Yates
+           j = next() % (k + 1);  swap(tt[k], tt[j])
+       shutter[s] = float32(tt[s])
 
-   Known-answer vectors: splitmix64 with x = 0 -> first output 0xe220a8397b1dcdaf;
-   PCG32 with (initstate, initseq) = (42, 54) -> 0xa15c02b7 0x7b47f409 0xba1d3330
-   0x83d2f293 0xbfa4784b 0xcbed606e (O'Neill's pcg32-demo).
+   ``concentric`` is Shirley-Chiu (same as reference/lens_sampling.py::concentric_disc)::
 
-3. make_samples(R, aperture, frame_seed), n = R*R. Draw order (one PCG stream):
+       ox = 2 ux - 1; oy = 2 uy - 1
+       if ox == 0 and oy == 0:  (0, 0)
+       elif |ox| > |oy|:  r = ox; phi = (pi/4) * (oy / ox)
+       else:              r = oy; phi = pi/2 - (pi/4) * (ox / oy)
+       (dx, dy) = (r cos phi, r sin phi)
 
-       sx = U(); sy = U()                            Cranley-Patterson shift
-       for k in 0 .. n-1:                            cell k = (i, j), i = k % R, j = k / R
-           jx = U(); jy = U()
-           u = frac((i + jx) / R + sx);  v = frac((j + jy) / R + sy)
-           lens[k] = aperture * concentric(u, v)
-       for k in 0 .. n-1:
-           t[k] = (k + U()) / n                      jittered shutter stratum k
-       for k in n-1 down to 1:                       Fisher-Yates (Durstenfeld)
-           m = next_u32() % (k + 1)
-           swap(t[k], t[m])
-       shutter = t
+   Everything is computed in IEEE double and rounded to float32 only when stored.
+   The integer stream and every uniform() are bit-exact across languages; lens values
+   can differ only if the platforms' double cos/sin differ in the last ulp (then the
+   float32 rounding almost always hides it).
 
-   frac(x) = x - floor(x). ``concentric`` is Shirley-Chiu (identical to
-   reference/lens_sampling.py::concentric_disc)::
+   Lens sample s is used by pixel class s. The CP shift changes the cell a class
+   sees from frame to frame, so each class is marginally uniform on the disc while
+   the n classes of one frame are stratified. The shutter strata are permuted
+   independently of the lens cells, so a_s and t_s are uncorrelated.
 
-       a = 2u - 1; b = 2v - 1
-       if a == 0 and b == 0:  return (0, 0)
-       if |a| > |b|:  r = a; phi = (pi/4) * (b / a)
-       else:          r = b; phi = pi/2 - (pi/4) * (a / b)
-       return (r cos phi, r sin phi)
+3. class_of(x, y, R) = ((x % R) + R) % R + R * (((y % R) + R) % R).
 
-   Floating-point arithmetic after U() is done in IEEE double (float64), in the
-   order written above (R, i, j, k, n converted to double). The integer stream
-   and every U() value are bit-exact across languages; lens/shutter values
-   agree to the last ulp of the platform's cos/sin (they are then rounded to
-   float for the kernel). Lens sample k is used by pixel class s = k: the CP
-   shift makes the cell seen by a class change from frame to frame, so each
-   class is marginally uniform on the disc and the n classes of one frame are
-   stratified. Lens and shutter use the same index k but the shutter strata
-   are permuted independently, so a_s and t_s are uncorrelated.
-
-4. class_of(x, y, R) = (x mod R) + R * (y mod R) with a non-negative modulo
-   (in C++: ((x % R) + R) % R).
-
-5. shifted_mean(mu, depth, z_f, f_px, a) = mu + f_px * a * (1/z_f - 1/depth)
-   per axis: a is the lens offset in world units (camera x/y), f_px = (fx, fy)
-   in render-buffer pixels. Same direction as reference/cameras.py::lens_camera
-   (camera centre moved by +a, principal point by f a / z_f).
+4. shifted_mean(mu, depth, z_f, f_px_xy, a) = mu + f_px_xy * a * (1/z_f - 1/depth),
+   per axis, no clamp. a is the lens offset in world units along the OpenCV camera
+   axes (x right, y down), the same convention as reference/cameras.py::lens_camera.
+   The prototype rasterises in image coordinates (row 0 at the top, y down), so a.y
+   is used as is. The CUDA kernel flips a.y internally because GPS's buffer has row 0
+   at the bottom.
 """
+
 from __future__ import annotations
 
 import math
@@ -83,193 +70,140 @@ import math
 import numpy as np
 
 M64 = (1 << 64) - 1
-M32 = (1 << 32) - 1
 GOLDEN = 0x9E3779B97F4A7C15
-PCG_MULT = 6364136223846793005
-INV_2_24 = 1.0 / (1 << 24)
+INV_2_53 = 1.0 / (1 << 53)
+
+
+def clamp_R(R) -> int:
+    R = int(R)
+    return 4 if R >= 4 else (2 if R >= 2 else 1)
 
 
 # ---------------------------------------------------------------------------
 # scalar reference implementation (plain Python integers)
 # ---------------------------------------------------------------------------
-def _splitmix64_mix(x: int) -> int:
-    z = x & M64
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
-    return z ^ (z >> 31)
-
-
 class SplitMix64:
-    def __init__(self, seed: int):
-        self.x = seed & M64
+    def __init__(self, frame_seed: int):
+        self.state = int(frame_seed) & 0xFFFFFFFF
 
     def next(self) -> int:
-        self.x = (self.x + GOLDEN) & M64
-        return _splitmix64_mix(self.x)
-
-
-class PCG32:
-    """pcg32 (XSH-RR) seeded from a 64-bit frame seed via splitmix64."""
-
-    def __init__(self, frame_seed: int):
-        sm = SplitMix64(frame_seed)
-        initstate = sm.next()
-        initseq = sm.next()
-        self.state = 0
-        self.inc = ((initseq << 1) | 1) & M64
-        self._step()
-        self.state = (self.state + initstate) & M64
-        self._step()
-
-    def _step(self):
-        self.state = (self.state * PCG_MULT + self.inc) & M64
-
-    def next_u32(self) -> int:
-        old = self.state
-        self._step()
-        xorshifted = (((old >> 18) ^ old) >> 27) & M32
-        rot = old >> 59
-        return ((xorshifted >> rot) | (xorshifted << ((32 - rot) & 31))) & M32
+        self.state = (self.state + GOLDEN) & M64
+        z = self.state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
+        return z ^ (z >> 31)
 
     def uniform(self) -> float:
-        return (self.next_u32() >> 8) * INV_2_24
+        return (self.next() >> 11) * INV_2_53
 
 
-def concentric(u: float, v: float):
-    a = 2.0 * u - 1.0
-    b = 2.0 * v - 1.0
-    if a == 0.0 and b == 0.0:
+def concentric(ux: float, uy: float):
+    ox = 2.0 * ux - 1.0
+    oy = 2.0 * uy - 1.0
+    if ox == 0.0 and oy == 0.0:
         return 0.0, 0.0
-    if abs(a) > abs(b):
-        r = a
-        phi = (math.pi / 4.0) * (b / a)
+    if abs(ox) > abs(oy):
+        r = ox
+        phi = (math.pi / 4.0) * (oy / ox)
     else:
-        r = b
-        phi = math.pi / 2.0 - (math.pi / 4.0) * (a / b)
+        r = oy
+        phi = math.pi / 2.0 - (math.pi / 4.0) * (ox / oy)
     return r * math.cos(phi), r * math.sin(phi)
 
 
-def _frac(x: float) -> float:
-    return x - math.floor(x)
+def _frac(v: float) -> float:
+    return v - math.floor(v)
 
 
 def make_samples(R: int, aperture: float, frame_seed: int):
     """R*R stratified lens samples (radius ``aperture``) and shutter times.
 
-    Returns (lens (R*R, 2) float64, shutter (R*R,) float64); index = pixel class.
+    Returns (lens (R*R, 2) float32, shutter (R*R,) float32); index = pixel class.
     """
-    R = int(R)
+    R = clamp_R(R)
     n = R * R
-    rng = PCG32(int(frame_seed))
+    A = float(np.float32(aperture))     # aperture is a float in CameraEffectsSettings
+    rng = SplitMix64(frame_seed)
     sx = rng.uniform()
     sy = rng.uniform()
-    lens = np.zeros((n, 2), dtype=np.float64)
-    Rf = float(R)
-    for k in range(n):
-        i, j = k % R, k // R
+    lens = np.zeros((n, 2), dtype=np.float32)
+    for s in range(n):
+        i, j = s % R, s // R
         jx = rng.uniform()
         jy = rng.uniform()
-        u = _frac((float(i) + jx) / Rf + sx)
-        v = _frac((float(j) + jy) / Rf + sy)
-        dx, dy = concentric(u, v)
-        lens[k, 0] = aperture * dx
-        lens[k, 1] = aperture * dy
-    nf = float(n)
-    t = [(float(k) + rng.uniform()) / nf for k in range(n)]
+        ux = _frac((i + jx) / R + sx)
+        uy = _frac((j + jy) / R + sy)
+        dx, dy = concentric(ux, uy)
+        lens[s, 0] = np.float32(A * dx)
+        lens[s, 1] = np.float32(A * dy)
+    tt = [(k + rng.uniform()) / n for k in range(n)]
     for k in range(n - 1, 0, -1):
-        m = rng.next_u32() % (k + 1)
-        t[k], t[m] = t[m], t[k]
-    return lens, np.asarray(t, dtype=np.float64)
+        j = rng.next() % (k + 1)
+        tt[k], tt[j] = tt[j], tt[k]
+    return lens, np.asarray(tt, dtype=np.float32)
 
 
 # ---------------------------------------------------------------------------
 # vectorised version over many frames (numpy uint64 wraps modulo 2^64)
 # ---------------------------------------------------------------------------
-def _u64(x):
-    return np.asarray(x, dtype=np.uint64)
-
-
-class _PCG32Vec:
+class _SplitMix64Vec:
     def __init__(self, frame_seeds):
-        with np.errstate(over="ignore"):
-            x = _u64(frame_seeds).copy()
-            g = np.uint64(GOLDEN)
-            x = x + g
-            initstate = self._mix(x)
-            x = x + g
-            initseq = self._mix(x)
-            self.inc = (initseq << np.uint64(1)) | np.uint64(1)
-            self.state = np.zeros_like(x)
-            self._step()
-            self.state = self.state + initstate
-            self._step()
+        self.state = np.asarray(frame_seeds).astype(np.uint64) & np.uint64(0xFFFFFFFF)
 
-    @staticmethod
-    def _mix(x):
-        z = x.copy()
-        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    def next(self):
+        with np.errstate(over="ignore"):
+            self.state = self.state + np.uint64(GOLDEN)
+            z = self.state.copy()
+            z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
         return z ^ (z >> np.uint64(31))
 
-    def _step(self):
-        with np.errstate(over="ignore"):
-            self.state = self.state * np.uint64(PCG_MULT) + self.inc
-
-    def next_u32(self):
-        old = self.state
-        self._step()
-        xorshifted = (((old >> np.uint64(18)) ^ old) >> np.uint64(27)) & np.uint64(M32)
-        rot = old >> np.uint64(59)
-        out = (xorshifted >> rot) | (xorshifted << ((np.uint64(32) - rot) & np.uint64(31)))
-        return out & np.uint64(M32)
-
     def uniform(self):
-        return (self.next_u32() >> np.uint64(8)).astype(np.float64) * INV_2_24
+        return (self.next() >> np.uint64(11)).astype(np.float64) * INV_2_53
 
 
-def _concentric_vec(u, v):
-    a = 2.0 * u - 1.0
-    b = 2.0 * v - 1.0
-    big_a = np.abs(a) > np.abs(b)
+def _concentric_vec(ux, uy):
+    ox = 2.0 * ux - 1.0
+    oy = 2.0 * uy - 1.0
+    big = np.abs(ox) > np.abs(oy)
     with np.errstate(divide="ignore", invalid="ignore"):
-        phi = np.where(big_a, (np.pi / 4.0) * (b / a), np.pi / 2.0 - (np.pi / 4.0) * (a / b))
-    r = np.where(big_a, a, b)
-    zero = (a == 0.0) & (b == 0.0)
+        phi = np.where(big, (np.pi / 4.0) * (oy / ox), np.pi / 2.0 - (np.pi / 4.0) * (ox / oy))
+    r = np.where(big, ox, oy)
+    zero = (ox == 0.0) & (oy == 0.0)
     r = np.where(zero, 0.0, r)
     phi = np.where(zero, 0.0, phi)
     return r * np.cos(phi), r * np.sin(phi)
 
 
 def make_samples_batch(R: int, aperture: float, frame_seeds):
-    """``make_samples`` for an array of frame seeds: lens (F, R*R, 2), shutter (F, R*R)."""
-    R = int(R)
+    """``make_samples`` for an array of frame seeds: lens (F, R*R, 2), shutter (F, R*R), float32."""
+    R = clamp_R(R)
     n = R * R
-    rng = _PCG32Vec(frame_seeds)
+    A = float(np.float32(aperture))     # aperture is a float in CameraEffectsSettings
+    rng = _SplitMix64Vec(frame_seeds)
     F = rng.state.shape[0]
     sx = rng.uniform()
     sy = rng.uniform()
-    lens = np.zeros((F, n, 2), dtype=np.float64)
-    Rf = float(R)
-    for k in range(n):
-        i, j = k % R, k // R
+    lens = np.zeros((F, n, 2), dtype=np.float32)
+    for s in range(n):
+        i, j = s % R, s // R
         jx = rng.uniform()
         jy = rng.uniform()
-        u = (float(i) + jx) / Rf + sx
-        v = (float(j) + jy) / Rf + sy
-        u = u - np.floor(u)
-        v = v - np.floor(v)
-        dx, dy = _concentric_vec(u, v)
-        lens[:, k, 0] = aperture * dx
-        lens[:, k, 1] = aperture * dy
-    nf = float(n)
-    t = np.stack([(float(k) + rng.uniform()) / nf for k in range(n)], axis=1) if n else np.zeros((F, 0))
+        ux = (i + jx) / R + sx
+        uy = (j + jy) / R + sy
+        ux = ux - np.floor(ux)
+        uy = uy - np.floor(uy)
+        dx, dy = _concentric_vec(ux, uy)
+        lens[:, s, 0] = (A * dx).astype(np.float32)
+        lens[:, s, 1] = (A * dy).astype(np.float32)
+    tt = np.stack([(k + rng.uniform()) / n for k in range(n)], axis=1)
     rows = np.arange(F)
     for k in range(n - 1, 0, -1):
-        m = (rng.next_u32() % np.uint64(k + 1)).astype(np.int64)
-        tk = t[:, k].copy()
-        t[:, k] = t[rows, m]
-        t[rows, m] = tk
-    return lens, t
+        j = (rng.next() % np.uint64(k + 1)).astype(np.int64)
+        tk = tt[:, k].copy()
+        tt[:, k] = tt[rows, j]
+        tt[rows, j] = tk
+    return lens, tt.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
