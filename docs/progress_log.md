@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-10-27 — patch 0009（warp 内协作压缩）合入 main，等 GPU A/B
+
+- 交错 kernel 新增第三个模板参数 `COMPACT`（默认开，`interleave_compaction` 开关可 A/B；R=1 始终用非压缩路径）。每 lane 对两次抽样做类判定得命中掩码；warp 内 popc + shfl_up 扫描得到密集命中队列；按 32 为一轮，每 lane 取第 j 个命中，shuffle 源 lane 的 q0 与命中位，从共享内存读该 Gaussian 的常量（每线程写一行、奇数步长避免 bank 冲突），执行与 0008 完全相同的溅射体。
+- 主机仿真：4000 个随机 warp、46 万次溅射，压缩调度与逐 lane 循环的 (lane, draw, class, pixel, pass, depth|colour) 多重集完全一致，0 不匹配；clang 29/29；parity 通过；0001–0008 逐字节不变。
+- 预估：R=2 溅射体轮数 2.8 → 1.1/draw，帧时间约 1.15–1.25× 针孔；寄存器 44–60。**未经 nvcc 与 GPU 验证。**
+- **SSH agent**：(1) `cuobjdump` 四个压缩实例的寄存器/local memory；(2) 压缩开/关的 PFM 应逐字节一致，不一致要查（FMA 收缩差异也不接受）；(3) `ab_frame_time.py` A/B 帧时间；(4) 若 R=2 仍 > 1.3×，用 Nsight 看 lane 利用率、bank 冲突、占用率，并试 `GPSDOF_COMPACT_BATCH 1`。详见 `docs/gps_notes.md`「Patch 0009」。
+
+---
+
 ## 2026-10-27（方案侧）— 对 daily §9 的答复；patch 0009（warp 协作压缩）立项
 
 - R=2 速度：并行两条线——patch 0009 做 warp 内协作压缩（目标 ≤ 1.3×，时间盒 11/2）；**E4 与 E8 速度部分现在就用 0008 跑**（R=2 按 1.5–2.0× 如实报，判据分级：目标 1.3×、可接受 2.0×）。「只处理首个命中类」有偏，不作为方案。
