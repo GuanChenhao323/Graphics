@@ -7,6 +7,8 @@ shutter motion blur for GPS. Each Gaussian's screen footprint is replaced by its
 moment-matched blurred version (Σ_b = Σ + c²/4·I + d dᵀ/12, α_b = α·√(det Σ / det Σ_b)),
 which GPS's unchanged Poisson opacity correction then renders without bias in opacity mass.
 
+> **方案 v2（2026-10-26 起执行）：[`docs/plan_v2_interleaved.md`](docs/plan_v2_interleaved.md)** — 主线方法改为交错镜头/快门采样（无偏），逐高斯矩匹配降为基线。
+>
 > Method and findings: [`docs/math.md`](docs/math.md) · progress and corrections to the plan:
 > [`docs/progress_log.md`](docs/progress_log.md) · GPS code notes: [`docs/gps_notes.md`](docs/gps_notes.md)
 
