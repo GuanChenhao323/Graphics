@@ -4,6 +4,16 @@
 
 ---
 
+## 2026-10-27（PDT 04:00–06:00，SSH agent）— E9 时间对画质、红斑核对
+
+详见 [`docs/daily/2026-10-27.md`](daily/2026-10-27.md) §19–21 和 [`docs/experiments_record.md`](experiments_record.md) 的 E9 一节。
+
+- 红斑：**是 CoC 截断（64 px）造成的**，不是渲染器差异。GPS 针孔对比 gsplat 针孔在同一区域 44.8 dB、没有斑；去掉截断后斑消失（+0.0167 → −0.002，31.2 → 42.6 dB），全图 +0.6 dB，单帧 +3%。
+- E9：x16 自动对焦 z_f ≈ 129，带截断时 GPS 停在 24.7 dB；不截断后正常收敛（64 帧 36.4 / 37.4，1024 帧 43 dB）。**98M 上曲线交叉**：景深整条曲线我们更好，相机运动约 1 秒以内领先；6M 上累积缓冲仍领先。不截断时 98M 的单帧代价是 1.5–1.9 倍。
+- 待决定：交错采样默认不截断？E3/E8 要不要重跑？FMA 修复由谁写？
+
+---
+
 ## 2026-10-27 — 论文初稿 `paper/draft.md`（v0.1）
 
 - 按范文（ArtGS / FreeArt3D / DS4D）和 GPS、3DGS 的写法组织：Abstract、Introduction（含 Contributions）、Related Work（三段，每段结尾与本文区分）、Preliminaries（3DGS、GPS 公式）、Method（问题定义、blur-then-composite 偏差分析、交错采样与无偏性论证、近似、采样、GPU 实现）、Experiments（设置、主表、偏差/方差、多层偏差、规模、消融）、Limitations、Conclusion、References、补充材料清单。

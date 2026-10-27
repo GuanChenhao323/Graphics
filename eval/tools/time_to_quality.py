@@ -133,9 +133,10 @@ def plot(a):
         sp = [r for r in pts if r["scale"] == scale]
         if not sp:
             continue
-        fig, axes = plt.subplots(2, 2, figsize=(11, 7.6), constrained_layout=True)
+        effs = a.effects.split(",")
+        fig, axes = plt.subplots(2, len(effs), figsize=(5.5 * len(effs), 7.6), constrained_layout=True, squeeze=False)
         md += [f"## {title}", "", "| effect | method | N / frames | time ms | PSNR | FLIP |", "|---|---|---|---|---|---|"]
-        for i, e in enumerate(EFFECTS):
+        for i, e in enumerate(effs):
             for j, (key, lab) in enumerate((("psnr", "PSNR (dB) ↑"), ("flip", "FLIP ↓"))):
                 ax = axes[j][i]
                 for m, (name, col, mk, lw) in STYLE.items():
@@ -148,7 +149,7 @@ def plot(a):
                         for r in q:
                             ax.annotate(f"{int(r['n'])}", (r["ms"], r[key]), textcoords="offset points",
                                         xytext=(4, -10 if m == "accum" else 5), fontsize=7, color=col)
-                if post and e == "dof16":
+                if post and e.startswith("dof16") and scale == "6M":  # measured on bicycle (E8) only
                     ax.axhline(post[0 if key == "psnr" else 1], ls=":", color="#2e9e6a", lw=1.3,
                                label="GPS + post-process DoF (CPU impl., no time)")
                 for frame_ms, txt in ((33.3, "30 fps"), (1000, "1 s")):
@@ -167,8 +168,9 @@ def plot(a):
                 if ll not in l:
                     h.append(hh); l.append(ll)
         fig.legend(h, l, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.07), frameon=False, fontsize=8)
-        fig.suptitle(f"Time to quality, {title}", fontsize=11)
-        out = os.path.join(a.fig_dir, f"time_to_quality_{scale}.png")
+        fig.suptitle(f"Time to quality, {title}" + (" (GPS without CoC / motion clamps, as the reference)"
+                                                     if all(e.endswith("nc") for e in effs) else ""), fontsize=11)
+        out = os.path.join(a.fig_dir, f"time_to_quality_{scale}{a.suffix}.png")
         fig.savefig(out, dpi=150, bbox_inches="tight")
         plt.close(fig)
         print("->", out)
@@ -195,6 +197,8 @@ def main():
     p.add_argument("--extra-postdof", default=None, help="PSNR,FLIP of the post-process DoF (dof16, 6M) for a reference line")
     p.add_argument("--fig-dir", default="results/paper_figs")
     p.add_argument("--md", default="results/e9/time_to_quality.md")
+    p.add_argument("--effects", default="dof16nc,mbcam48nc", help="columns of the figure (comma separated)")
+    p.add_argument("--suffix", default="", help="appended to the figure file names")
     a = ap.parse_args()
     collect(a) if a.cmd == "collect" else plot(a)
 

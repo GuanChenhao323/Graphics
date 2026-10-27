@@ -26,6 +26,7 @@
 | E8-Q | 完整基线集，画质，64 帧 | **主表（画质）** | 0008 | `e8_baselines.yaml`（quality） | `results/e8/`、`results/e8/quality/` |
 | E8-QF | 画质随帧数变化（64/256/1024） | **偏差与方差的权衡** | 0009 | `e8_quality_frames.yaml` | `results/e8/quality_vs_frames.*` |
 | E8-S | 完整基线集，速度 | **主表（速度）** | 0009 | `e8_baselines.yaml`（x1/x4/x9/x16/truck） | `results/e8/main_table.md`、`results/e8/speed/` |
+| E9 | 时间对画质（6M / 98M），截断对比 | **时间对画质曲线** | 0009 | `e9_time_to_quality.yaml` | `results/e9/`、`results/paper_figs/time_to_quality_*.png` |
 | P8 | patch 0008 性能剖析 | 工程：kernel 拆分、warp 分歧诊断 | 0006/0007/0008 + 诊断构建 | `results/perf0008/ab_frame_time.py` | `results/perf0008/` |
 | P9 | patch 0009（warp 协作压缩）性能 | 工程：压缩开/关、BATCH、FMA | 0008/0009 + 变体 | `results/perf0009/bench_compaction.py` | `results/perf0009/` |
 | FIG | 论文用的整幅对比图和误差图 | 主图 / 补充材料 | 0008/0009 数据 | `eval/tools/paper_figures.py` | `results/paper_figs/` |
@@ -105,6 +106,7 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 这类“逐高斯 CoC + 排序混�
 - 实时画质依赖 GPS 已有的时域累积：单帧只是一张随机帧，64 帧（约 0.5 秒）才到 36 dB。我们的贡献是**让累积收敛到物理正确的结果**。
 - SSIM/LPIPS 对 GPS 的颗粒噪声惩罚重，所以 64 帧时有偏但无噪的基线在这两项上占优；到 256/1024 帧时我们反超（E8-QF）。
 - GPS 对比 3DGS 本身就有约 36.4 dB 的差异（T1），评测里把它记作我们的误差，因此比较方式对我们不利。
+- **CoC/运动截断**（`coc_max_px` 64、`motion_max_px` 256）是 v1 留下的。截断后近处的大模糊不够，结果收敛不到参考图：E1/E3/E8 都是带截断跑的，在 bicycle 上影响很小（全图约 −0.6 dB，主图左下角一小块）；在深度范围极大的 x16 上影响很大（E9）。
 
 ---
 
@@ -401,6 +403,48 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 这类“逐高斯 CoC + 排序混�
   - 这是 GPS 本身的特性，不是我们引入的：GPS 针孔 64 帧要 285 ms，gsplat 针孔一张只要 10.5 ms。
   - 合理的定位是：在 GPS 的交互式、渐进累积渲染里（单帧比 3DGS 快 2.4 倍，大场景同样如此），以 1.2–1.3 倍的单帧代价加入物理正确的景深和运动模糊，并收敛到参考图。论文的说法怎么定由方案 AI 决定（daily 10-27 §18）。
 
+
+### E9：时间对画质曲线（patch 0009，`eval/configs/e9_time_to_quality.yaml`，`results/e9/`）
+- 目的（daily 10-27 §18 第 16 条）：在同等 GPU 时间下比较各方法的画质。规模取 6.1M（真实 bicycle）和 98.1M（x16）两档。
+- 设置：
+  - 画质和计时都在同一场景、同样 3 个相机上测（q6m/q98m 测画质，t6m/t98m 计时，计时协议同 E8）。
+  - GPS 方法测 1/4/16/64/256/1024 帧，时间 = 帧数 × 实测单帧时间。
+  - 3DGS 累积缓冲：N = 1/4/16/64，单独渲染两组种子（1001/1002），不使用参考图自己的样本；时间 = N × 实测 3DGS 针孔单次时间。实测的 N=16（6M 175 ms，98M 547 ms）与 16 × 针孔一致。
+  - DOF-GS 式：一张图，实测时间。
+  - 后处理景深：CPU 实现，没有时间，只在 6M 图上画一条水平参考线（E8 数据）。
+- **截断问题（重要）**：
+  - GPS 有 CoC 截断（`coc_max_px` = 64）和运动截断（`motion_max_px` = 256），参考图两者都没有。
+  - x16 场景自动对焦在 z_f ≈ 129，最近的内容在 z ≈ 4，近处的 CoC 半径和位移达到几百甚至上千像素，被截断后所有 GPS 方法都停在偏差上限：R=2 只有 24.7 dB（景深）/ 25.0 dB（运动），1024 帧也一样。
+  - 因此 E9 另加了不截断的效果 `dof16nc` / `mbcam48nc`（截断设为 100000，与参考图定义一致），两组结果都保留。
+  - 论文曲线用 nc 版本：`results/paper_figs/time_to_quality_{6M,98M}.png`；带截断的版本是 `*_clamped.png`，数据在 `time_to_quality_clamped.md`。
+- 主要数据（nc，3 个相机平均）：
+
+| 规模，效果 | ours R=2：帧数 → 时间 / PSNR | 3DGS 累积缓冲：N → 时间 / PSNR | DOF-GS 式 | v1 上限 |
+|---|---|---|---|---|
+| 6M dof16 | 16 → 102 ms / 30.8；64 → 408 ms / 36.3；1024 → 6.5 s / 43.1 | 4 → 45 ms / 28.5；16 → 181 ms / 36.7；64 → 725 ms / 44.8 | 28 ms / 26.4 | 27.3 |
+| 6M mbcam48 | 16 → 109 ms / 31.1；64 → 436 ms / 36.5；1024 → 7.0 s / 43.1 | 16 → 181 ms / 39.4；64 → 725 ms / 52.4 | 28 ms / 23.0 | 22.9 |
+| 98M dof16 | 4 → 92 ms / 24.5；16 → 369 ms / 30.8；64 → 1.48 s / 36.4；1024 → 23.6 s / 42.8 | 4 → 136 ms / 23.6；16 → 546 ms / 30.6；64 → 2.18 s / 37.0 | 286 ms / 19.1 | 21.7 |
+| 98M mbcam48 | 16 → 292 ms / 32.0；64 → 1.17 s / 37.4；1024 → 18.7 s / 43.1 | 16 → 546 ms / 33.8；64 → 2.18 s / 42.8 | 286 ms / 19.9 | 20.5 |
+
+- 结论：
+  - **6M**：起步阶段（约 25 ms，4 帧）我们和累积缓冲相当，之后累积缓冲在 PSNR 上领先，与 E8-S 一致，是 GPS 的固有特性。
+  - **98M：曲线交叉。** 景深在整条曲线上都是我们更好（同样时间 PSNR 高约 1–2 dB，FLIP 也更低）；相机运动在约 1 秒以内是我们领先，之后被累积缓冲追上。
+  - DOF-GS 式在 98M 上要 286 ms，只有 19–20 dB；v1 停在 20–22 dB。
+- **不截断的代价**：
+  - 98M：R=2 单帧 23.1 ms（景深）/ 18.2 ms（运动），是 GPS 针孔 12.1 ms 的 1.91 / 1.51 倍（带截断时 15.2 / 15.5 ms）。近处内容的模糊很大，类的并集包围盒随之变大。v1 不截断时更慢（30.2 ms，点数暴增）。
+  - 6M：基本没有额外开销（6.38 对 6.37 ms）。
+  - 这个代价是为正确性付的：带截断时 98M 上停在 24.7 dB。是否把交错采样的默认截断改掉，由方案 AI 决定（daily §19）。
+- FLIP 下限约 0.045，是 GPS 和 3DGS 渲染器本身的差异（GPS 针孔 1024 帧对 gsplat 针孔为 0.049），累积缓冲本身就是 3DGS，所以能到更低。
+- 图：`results/paper_figs/time_to_quality_6M.png`、`time_to_quality_98M.png`（各 2×2：PSNR/FLIP × 景深/运动，横轴为对数时间，标了 30 fps 和 1 秒）；数据：`results/e9/points.csv`、`results/e9/time_to_quality.md`。
+
+### 主图左下角红斑的核对（`results/paper_figs/spot_check_c050_dof16.png`）
+- 方案 AI 原以为是渲染器固有差异，**核对后结论是 CoC 截断造成的**。
+- 在同一区域（c050，测量框 [389, 1062, 509, 1182]，长椅左边很近的植物）：
+  - GPS 针孔对比 gsplat 针孔：亮度偏差 −0.003、44.8 dB，没有斑；
+  - ours R=2（截断 64 px）：+0.0167、31.2 dB（256 帧和 1024 帧一样）；
+  - ours R=2（不截断）：−0.0020、42.6 dB，全图 PSNR 38.15 → 38.74，单帧时间 7.74 → 7.99 ms。
+- **图注写法**：“左下角残留的小块误差来自实现中的 CoC 截断（64 px），参考图不截断；去掉截断后消失（见补充材料）。”
+
 ---
 
 ## 5. 性能工程（补充材料或实现细节一节）
@@ -444,6 +488,8 @@ DOF-GS、DoF-Gaussian、Cinematic Gaussians 这类“逐高斯 CoC + 排序混�
 
 | 建议用途 | 文件 | 内容 |
 |---|---|---|
+| **时间对画质** | `results/paper_figs/time_to_quality_6M.png`、`time_to_quality_98M.png` | E9：小场景累积缓冲占优，大场景曲线交叉 |
+| 红斑核对（补充材料） | `results/paper_figs/spot_check_c050_dof16.png` | 主图左下角的误差来自 CoC 截断 |
 | **主图（景深）** | `results/paper_figs/fullframe_c050_dof16.jpg` | 参考、ours 64/1024 帧、v1、DOF-GS 式、后处理景深，下排是带符号的亮度误差图，标有裁剪框 |
 | **主图（运动模糊）** | `results/paper_figs/fullframe_c000_mbcam48.jpg` | 同上（不含后处理景深） |
 | 补充：其他相机 | `results/paper_figs/fullframe_c{000,100}_dof16.jpg`、`fullframe_c{050,100}_mbcam48.jpg`、`fullframe_*_pinhole.jpg` | 同上；针孔图只是 GPS 自身误差的参照 |
