@@ -2,9 +2,15 @@
 
 This note is the reference for the method section of the report. Every formula
 here is implemented twice — in CUDA (`build/gps/src/dof/camera_effects.cuh`, shipped
-as `patches/0001`) and in Python (`prototype/dof_footprint.py`) — and
-`tests/test_camera_effects_parity.py` checks that the two agree. Numbers quoted
-below come from `results/bias/` (CPU experiment, `prototype/test_bias.py`).
+as `patches/0001` and `patches/0007`) and in Python (`prototype/dof_footprint.py`,
+`prototype/interleave.py`) — and `tests/test_camera_effects_parity.py` checks that
+the two agree. Numbers quoted below come from `results/bias/` (CPU experiment,
+`prototype/test_bias.py`).
+
+**Status (plan v2, 2026-10-26).** The method is *interleaved lens/shutter sampling*
+(Sec. 11). The per-Gaussian moment matching of Sec. 3–7 is the **v1 baseline**: it
+has a systematic bias on stacked Gaussians (Sec. 11.1) and is kept in the renderer
+behind `--no-interleave` / `"method": "moment"` for comparison.
 
 Notation: all screen quantities are in *render-buffer pixels*, i.e. the
 supersampled buffer GPS splats into (`up_width = width * ss`). A Gaussian has
@@ -53,7 +59,7 @@ p₁ is blurred by the segment [p₀, p₁].
 Both effects are averages of pinhole images, so **the reference is exact and
 computable** with any pinhole 3DGS rasteriser (we use gsplat).
 
-## 3. Moment-matched blurred footprint (our method)
+## 3. v1 baseline: moment-matched blurred footprint
 
 Under defocus a Gaussian's opacity profile becomes α·(G ⊛ U_disc(c)); under motion
 α·(G ⊛ U_segment). Neither is Gaussian. We replace it by the Gaussian with the same
@@ -75,7 +81,7 @@ use (Σ_b, α_b) but the sampler use (Σ, α). The patch therefore modifies
 α_b/α and the cutoff (Sec. 5) into `splatGaussianPoint`. Splatting, work
 distribution, culling and temporal accumulation are untouched.
 
-## 4. Why per-point lens offsets are biased (Jensen)
+## 4. v1 baseline: why per-point lens offsets are biased (Jensen)
 
 Classic stochastic rasterisation (McGuire 2010, Laine 2011) gives every sample its
 own lens position. Transplanted to GPS: sample a point from the pinhole Gaussian,
@@ -104,7 +110,7 @@ grows with α*. The **exact-disc** variant below has neither and is the best met
 in all 21 configurations (RMSE ≤ 0.0010, versus 0.0001–0.0093 for ours and up to
 0.029 for per-point offsets).
 
-## 5. The 1/255 cutoff must scale with the blur (new finding)
+## 5. v1 baseline: the 1/255 cutoff must scale with the blur
 
 GPS rejects a point when α(q) < 1/255 at its pixel (like 3DGS skips such
 fragments). Under blur α_b = α·√(det Σ/det Σ_b) can be tiny — in 2D the ratio is
@@ -124,7 +130,7 @@ removes the same fraction from the blurred Gaussian. It equals 1/255 without blu
 so pinhole rendering is bit-identical to GPS. Measured mass with the scaled cutoff:
 0.980 at α = 0.2, c = 32 (the expected 1 − 1/(255·0.2) = 0.980).
 
-## 6. Blur does not increase the point count (correction to the plan)
+## 6. v1 baseline: blur does not increase the point count
 
 The plan expected the number of points to grow with c² and proposed the CoC clamp
 c_max mainly against point explosion. With mass conservation,
@@ -141,7 +147,7 @@ approximation error and the tile rectangles, but it is not needed against point
 explosion. The CUDA frame-time measurements (T4, scaling) will show which of these
 dominates.
 
-## 7. Exact disc (planning doc Sec. 5.4)
+## 7. v1 baseline: exact disc (planning doc Sec. 5.4; dropped in plan v2)
 
 Because GPS only needs α_b(q) and samples from −ln(1−α_b(q)), we can use the true
 convolution α_b(q) = α·(G ⊛ U_disc(c))(q) and sample it by rejection from the
@@ -177,6 +183,11 @@ but it is not what GPS computes.
   also uses the shutter-close camera, so a Gaussian that is behind the near plane at
   shutter close contributes no streak, and one whose shutter-open position is behind
   the camera gets no motion blur.
+* **Since patch 0007** (interleaved, Sec. 11): occlusion culling still defaults to off
+  whenever a blur is on (headless jobs without an explicit `occlusion_culling`); BVH
+  culling is bypassed under motion blur as before **and under interleaved DoF**, so the
+  border loss described above no longer exists for the interleaved method (it remains
+  for the v1 baseline). Per-Gaussian culling uses the union bounding box of Sec. 11.6.
 
 ## 10. Known approximations (discussion section)
 
@@ -196,3 +207,157 @@ but it is not what GPS computes.
    quantised (USE_COMPRESSED_GAUSSIANS; `GPS_DOF_NO_COMPRESSION=ON` turns it off).
    These shift GPS's pinhole image away from 3DGS and are measured as the
    "GPS pinhole vs gsplat pinhole" baseline error.
+6. Interleaved method (Sec. 11): items 1, 2 and the moment-matching parts of 4 do not
+   apply; item 3 applies in the form of Sec. 11.5 (centre-camera Σ and colour, screen-space
+   linear motion).
+
+## 11. Interleaved lens/shutter sampling (the method since plan v2)
+
+English version of `docs/plan_v2_interleaved.md` Sec. 1–2, with the details the
+CUDA implementation (`patches/0007`) had to settle. Python twin: `prototype/interleave.py`.
+
+### 11.1 Why per-Gaussian blur is biased on stacked Gaussians
+
+The thin-lens image is an expectation over the lens sample a of pinhole images. In
+front-to-back order, with Δ_i(a) = f·a·(1/z_f − 1/z_i) the screen shift of Gaussian i,
+
+    I(q) = E_a[ Σ_i c_i α_i(q − Δ_i(a)) Π_{j<i} (1 − α_j(q − Δ_j(a))) ]   (+ background · Π_j (1 − α_j)).
+
+The **same** a moves all Gaussians, so the coverages of different layers are correlated.
+The v1 method (Sec. 3) first takes the expectation per Gaussian, ᾱ_i(q) = E_a[α_i(q − Δ_i(a))]
+(which the moment-matched, mass-conserving footprint approximates), and then composites
+1 − Π_i (1 − ᾱ_i): it replaces the *expectation of a product* by the *product of
+expectations*. For two coincident layers with random coverage α at q,
+
+    physical:  E[1 − (1 − α)²]        v1:  1 − (1 − E α)²,
+
+and since x ↦ (1 − x)² is convex, E[(1 − α)²] ≥ (1 − E α)²: **v1 is too opaque** wherever
+several defocused layers overlap, with equality only if α is deterministic (in focus).
+This is a bias of the per-frame expectation, so it does not average out over frames —
+which is what the W1 T4 experiment showed for the off-focus foreground. GPS's stochastic
+transparency is not at fault: its estimate P(q empty) = Π_i P(no point of i lands on q) is
+exact *conditionally on one camera*, because the point processes of different Gaussians
+are independent given the camera. If every Gaussian of a frame uses the same a, the frame
+is an exact GPS render of camera C(a) and the frame average is unbiased (the shared-sample
+estimator, validated with `frame_cameras`: 64 frames ≈ 36 dB, independent of blur size).
+Per-CoC splatting methods (DOF-GS, DoF-Gaussian, Cinematic Gaussians: blur each Gaussian
+by its CoC, then sort and alpha-blend) compute the same product of expectations and share
+the bias; E3 quantifies it against the exact reference.
+
+### 11.2 The fixed-point problem and class enumeration
+
+The shared-sample estimator needs many frames: one lens sample per frame. Stochastic
+rasterisation of triangles (McGuire 2010, Laine 2011) gives every *pixel sample* its own
+lens position and tests coverage there. GPS splats the other way, from a point to a pixel,
+and the pixel a point lands in depends on the lens sample:
+
+    pixel = floor(μ_i + Δ_i(a) + L·xy)          (L Lᵀ = Σ_i, xy from GPS's corrected normal sampler)
+
+If the lens sample is a property of the pixel, a = a(pixel), this is a fixed-point
+equation in the pixel (a problem triangle rasterisation does not have); giving every
+*point* its own a instead is the biased per-point offset of Sec. 4. We solve the
+fixed-point equation exactly by enumeration. Render-buffer sub-pixel (x, y) belongs to
+
+    s(x, y) = (x mod R) + R · (y mod R) ∈ {0, …, R² − 1},     R ∈ {1, 2, 4},
+
+and each class has one lens sample a_s and one shutter time t_s per frame. For every
+standard-normal pair xy that GPS draws for Gaussian i, all classes are tried:
+
+    μ_{i,s} = p_open,i + t_s (p_close,i − p_open,i) + f · a_s · (1/z_f − 1/z_{i,s})
+    z_{i,s} = z_open,i + t_s (z_close,i − z_open,i)
+    pixel_s = floor(μ_{i,s} + L·xy);   splat into pixel_s  iff  s(pixel_s) = s,
+
+where every test of the candidate — GPS's tile-aligned 3σ bounds, the opacity
+α_i·G(μ_{i,s} − pixel_s), the 1/255 cutoff, the depth z_{i,s} — is that of the
+**pinhole** Gaussian with mean μ_{i,s}. Σ_i, α_i, the point count λ_i and the cutoff are
+the pinhole values: no moment matching, no α scaling, no cutoff scaling. The accepted
+candidates are exactly the solutions of the fixed-point equation (0, 1 or several per xy).
+
+### 11.3 Unbiasedness, class by class
+
+Fix a class s. Its candidates over all of GPS's samples of Gaussian i are precisely the
+points GPS would splat for the pinhole Gaussian with mean μ_{i,s}, i.e. for the camera
+moved by a_s to time t_s: same Poisson count λ_i, same xy, same tests. Restricting them to
+the class-s pixels keeps exactly that pinhole render's values on those pixels. All
+Gaussians use the same (a_s, t_s) in class s, so **the class-s pixels of a frame hold a
+GPS render of camera C(a_s, t_s)** — the shared-sample estimator — and the R² classes are
+R² such estimators interleaved in one frame. (Classes share the xy draws, so they are
+correlated with each other, but each one is marginally exact.) GPS's Li₂ correction,
+Poisson counts, K = ss² grouping and stochastic transparency hold unchanged, because
+inside a class this is an ordinary GPS render.
+
+Per class and frame, (a_s, t_s) has the distribution the reference integrates: the
+Cranley–Patterson shift makes each jittered cell sample uniform on [0, 1)², the concentric
+map is area preserving (uniform on the disc of radius A), the permuted shutter value at
+position s is a uniformly chosen stratum with a uniform jitter (uniform on [0, 1)), and
+the permutation is drawn independently of the lens samples (a_s ⟂ t_s). Hence for every
+render-buffer pixel q, E[frame(q)] = E_{a,t}[GPS_pinhole(C(a, t))(q)]; the resolve's box
+filter and temporal accumulation converge to the thin-lens / shutter integral of GPS
+pinhole renders. With R ≤ ss an output pixel sees all classes in one frame (R = 2 at
+ss = 2: 4 samples per output pixel per frame). With R = 4 at ss = 2 the 4×4 pattern spans
+2×2 output pixels: each output pixel gets 4 of the 16 samples per frame (still unbiased
+per pixel; the CP shift changes which ones every frame) and a 2×2 neighbourhood sees all 16.
+
+Sample generation (host, `GpsDof::make_samples`; the bit-exact algorithm is in the header
+comment of `camera_effects.cuh`): splitmix64 seeded with the frame counter; one CP shift; a
+jittered R×R grid mapped by Shirley–Chiu to the disc and scaled by A; one jittered time in
+each of the R² shutter strata; an independent Fisher–Yates permutation of the shutter array.
+`tests/test_camera_effects_parity.py` checks the C++ samples against that specification and
+against the Python twin. Axes: a is in the reference's OpenCV camera axes
+(`reference/cameras.py::lens_camera`: camera centre moved by +a, principal point by
++f·a/z_f, so a point at depth z moves by f·a·(1/z_f − 1/z)); GPS's render buffer has row 0
+at the bottom, so the kernel uses (a_x, −a_y).
+
+### 11.4 The expected number of splats stays one
+
+Per xy the number of accepted candidates is Σ_s 1[s(pixel_s) = s]. When the footprint
+L·xy spreads over ≳ R pixels, pixel_s mod R is close to uniform for every s, each candidate
+is accepted with probability ≈ 1/R², and the **expected number of splats per sample is 1**,
+as for pinhole GPS. In focus (all μ_{i,s} equal) exactly one class matches — the class of
+the common pixel — and the method is pinhole GPS (R = 1 always has the single candidate of
+class 0). The host emulation of the kernel loop measures 1.0007 accepted candidates per
+sample over random footprints, defocus and motion (`tests/cpp/test_camera_effects.cpp
+selfcheck`). The extra cost is R² × (two FMAs, a floor and a mask compare) per sample, plus
+one reciprocal per candidate under motion blur; λ, the K grouping, the workload
+distributor and the expected number of atomics are unchanged. Rejections at the tile
+rectangle grow only through the larger union bounds (Sec. 11.6).
+
+### 11.5 The one approximation: covariance and colour of the centre camera
+
+Moving the camera by a changes the perspective Jacobian at the Gaussian by a relative
+O(|a|/z) and the SH view direction by an angle O(|a|/z); the kernel moves only the mean and
+keeps Σ_i and the colour of the centre (shutter-close) camera. Under motion blur the mean
+moves linearly in screen space between the exactly reprojected shutter-open and
+shutter-close positions (depth interpolated the same way), while the reference interpolates
+poses (lerp/slerp): second order in the rotation per exposure, as in v1 (Sec. 10.3). The
+shared-sample runs of `eval/tools/shared_sample.py` re-render with the moved camera and so
+do *not* make this approximation; they reach 35.6–35.8 dB against the reference versus
+35.7 dB for the pinhole GPS-vs-reference baseline, i.e. GPS's own error dominates and the
+first-order covariance term is expected to be negligible. E0 (interleaved R = 1 vs
+`shared_sample.py`, ±0.3 dB) measures exactly this difference.
+
+### 11.6 Implementation notes (patch 0007)
+
+* `loadAndTransformGaussian` (run by the preprocess kernel and again by every point thread)
+  skips `blur_footprint` when interleaved and returns the pinhole μ, Σ, det, α_scale = 1,
+  cutoff 1/255, plus p_open and the shutter-open view depth (clip w of `vp_open`, clamped to
+  the 0.2 near limit). Its bounds are the **union over all classes**: the box of the motion
+  segment, expanded per axis by f · max_s|a_s| · max(|g(z_open)|, |g(z_close)|) with
+  g = 1/z_f − 1/z (monotone in z, so |g| peaks at an end point), 1 px float slack, and the
+  pinhole extent ceil(3√Σ). Frustum culling and (if enabled) occlusion culling use this
+  box; the host self-check verifies that every class's tile bounds lie inside it
+  (0 violations in 22 670 cases).
+* `splatGaussianPoint` dispatches to `splatGaussianPointInterleaved<R, MOTION>`; the class
+  loop is fully unrolled, so `lens[s]` / `shutter[s]` are constant-offset reads of the
+  kernel parameter block. Per accepted candidate it recomputes the tile-aligned bounds of
+  the pinhole Gaussian at μ_{i,s} (same rounding as `compute2DGaussianBounds3DGS`), δ, the
+  1/255 test and, under motion, the depth. R = 1 hoists mean, bounds and depth out of the
+  sample loop.
+* Clamps carried over from v1: the CoC clamp `coc_max_px` becomes |1/z_f − 1/z| ≤
+  coc_max / (max(f)·A), identical to v1's clamp of c; the motion clamp `motion_max_px`
+  shortens the 3D segment towards the shutter-close end (screen motion and depth change
+  scaled together). Set both to 0 for the unclamped integral the reference computes.
+* Classes live on (x, y) of the supersampled buffer only; the `numPasses` layers
+  (`--samples-per-pixel`) of a pixel share its class. Using the pass index as an extra
+  class dimension is the optional extension of plan v2 Sec. 2.5.
+* The v1 baseline (Sec. 3–7) is unchanged behind `interleaved = false`.
