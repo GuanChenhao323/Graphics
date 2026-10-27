@@ -48,22 +48,33 @@ def curves(csv_path, out):
     plt = _plt()
     os.makedirs(out, exist_ok=True)
     rows = read_rows(csv_path)
+    # with several methods (plan v2) every (variant, method) is its own series "variant/method"
+    multi = len({r.get("method") or "default" for r in rows}) > 1
+
+    def series(r):
+        return f"{r['variant']}/{r.get('method') or 'default'}" if multi else r["variant"]
     g = defaultdict(list)
     for r in rows:
-        g[(r["effect"], r["variant"], int(r["spp"]))].append(r)
+        g[(r["effect"], series(r), int(r["spp"]))].append(r)
     effects = sorted({k[0] for k in g})
     variants = sorted({k[1] for k in g})
-    base_var = "ours" if "ours" in variants else variants[0]
+    plain = sorted({r["variant"] for r in rows})
+    base = "ours" if "ours" in plain else plain[0]
+    base_series = [v for v in variants if v == base or v.startswith(base + "/")]
+    base_var = base_series[0]
 
     fig, ax = plt.subplots(figsize=(5.5, 3.8))
     for e in effects:
-        spps = sorted({k[2] for k in g if k[0] == e and k[1] == base_var})
-        ys = [np.nanmean([fnum(r["psnr"]) for r in g[(e, base_var, s)]]) for s in spps]
-        ax.plot(spps, ys, marker="o", label=e)
+        for bs in base_series:
+            spps = sorted({k[2] for k in g if k[0] == e and k[1] == bs})
+            if not spps:
+                continue
+            ys = [np.nanmean([fnum(r["psnr"]) for r in g[(e, bs, s)]]) for s in spps]
+            ax.plot(spps, ys, marker="o", label=e if len(base_series) == 1 else f"{e} {bs.split('/', 1)[-1]}")
     ax.set_xscale("log", base=2)
     ax.set_xlabel("samples per pixel (progressive frames x spp)")
     ax.set_ylabel("PSNR vs reference (dB)")
-    ax.set_title(f"Convergence ({base_var})")
+    ax.set_title(f"Convergence ({base})")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=7)
     fig.tight_layout()

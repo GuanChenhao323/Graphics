@@ -7,9 +7,11 @@ Writes into the run directory
   jobs_ref.json      -> reference/render_reference.py --jobs
   manifest.json      -> eval/metrics.py --manifest (pairs GPS output <-> reference)
   resolved.json      -> the concrete aperture / focus / motion per camera and effect
+  jobs_baseline_<b>.json  (only with ``baselines``) -> eval/baselines/<script>.py --jobs
 
 Effects (one reference image per camera) are listed under ``effects``; GPS-only
-ablations (same reference) under ``variants``. See eval/configs/README.md.
+ablations (same reference) under ``variants``; GPS methods (plan v2: interleaved R=1/2/4
+vs the moment-matching baseline) under ``methods``. See eval/configs/README.md.
 
 Scene-independent parameters
   dof.focus: auto            -> opacity-weighted median view depth of the visible Gaussians
@@ -18,11 +20,32 @@ Scene-independent parameters
                                 radius of coc_px output pixels: A = c z_f / (f (1 - 1/k))
   motion.camera_shift_px P   -> shutter-open camera shifted along its own x axis so that a
                                 point at the focus/median depth moves P output pixels
+
+Plan-v2 extensions (all optional; a config without them expands exactly as before)
+  methods: [{name, method, interleave}]
+                             -> every GPS job of a blurred effect is fanned out once per
+                                method (job fields "method" / "interleave"); pinhole effects
+                                get one job (method "default"). No ``methods`` = no fields
+                                passed, the headless default applies, method column "default".
+  effects[].cameras          -> render this effect only for these camera indices
+  crops: [{name, camera, rect: [x0, y0, x1, y1], effects?}]
+                             -> output-pixel rectangles (top-down rows, x1/y1 exclusive)
+                                attached to the matching manifest pairs; eval/metrics.py
+                                reports signed bias / RMSE / PSNR / luminance bias inside them
+  baselines: [{name, script, effects?}]
+                             -> non-GPS renderers (eval/baselines/<script>.py --jobs ...) whose
+                                outputs are paired with the same references (method = name)
+  reference_from: [run dirs] -> reuse reference images of earlier runs whose reference job is
+                                identical (same scene, camera, resolved dof/motion, samples,
+                                background); matching references are symlinked into <run>/ref
+  scenes: [{tag, model_path, ...}] + --scene TAG
+                             -> one config for several scenes (scaling); the run is <name>_<tag>
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import glob
 import json
 import os
 import sys
@@ -38,6 +61,176 @@ from ply_io import sample_means_opacity  # noqa: E402
 GPS_DEFAULTS = {"samples_per_pixel": 1, "supersampling_factor": 2, "frames": [16], "warmup_frames": 4,
                 "occlusion_culling": True, "hierarchical_culling": True, "reduce_point_count": True,
                 "scale_alpha_cutoff": True, "save_depth": False, "save_png": True}
+
+METHOD_KINDS = ("interleaved", "moment")
+INTERLEAVE_R = (1, 2, 4)
+DEFAULT_METHOD = "default"
+BASELINE_SCRIPTS = {"dofgs_gsplat": os.path.join(ROOT, "eval", "baselines", "dofgs_gsplat.py"),
+                    "postprocess_dof": os.path.join(ROOT, "eval", "baselines", "postprocess_dof.py")}
+
+
+def parse_methods(cfg):
+    """``methods:`` -> [{name, fields, kind, interleave}], or None when absent (old behaviour).
+
+    ``fields`` is what goes into the gps_headless job: {"method": kind} plus {"interleave": R}
+    when given. An interleaved method without ``interleave`` uses the headless default (R=4)."""
+    ms = cfg.get("methods")
+    if not ms:
+        return None
+    out, seen = [], set()
+    for m in ms:
+        if isinstance(m, str):
+            m = {"name": m}
+        name = str(m["name"])
+        if name in seen or name == DEFAULT_METHOD:
+            raise ValueError(f"methods: duplicate or reserved name {name!r}")
+        seen.add(name)
+        kind = m.get("method", "interleaved")
+        if kind not in METHOD_KINDS:
+            raise ValueError(f"methods[{name}]: method must be one of {METHOD_KINDS}, got {kind!r}")
+        fields = {"method": kind}
+        R = None
+        if m.get("interleave") is not None:
+            if kind != "interleaved":
+                raise ValueError(f"methods[{name}]: 'interleave' only applies to method 'interleaved'")
+            R = int(m["interleave"])
+            if R not in INTERLEAVE_R:
+                raise ValueError(f"methods[{name}]: interleave must be one of {INTERLEAVE_R}, got {R}")
+            fields["interleave"] = R
+        out.append({"name": name, "fields": fields, "kind": kind,
+                    "interleave": R if R is not None else (4 if kind == "interleaved" else 0)})
+    return out
+
+
+def parse_crops(cfg):
+    out = []
+    for c in cfg.get("crops") or []:
+        r = [int(v) for v in c["rect"]]
+        if len(r) != 4 or r[2] <= r[0] or r[3] <= r[1] or min(r) < 0:
+            raise ValueError(f"crop {c.get('name')}: rect must be [x0, y0, x1, y1] with 0 <= x0 < x1, 0 <= y0 < y1")
+        out.append({"name": str(c["name"]), "camera": int(c["camera"]), "rect": r,
+                    "effects": list(c["effects"]) if c.get("effects") else None})
+    return out
+
+
+def crops_for(crops, ci, effect_name):
+    return [{"name": c["name"], "rect": c["rect"]} for c in crops
+            if c["camera"] == ci and (c["effects"] is None or effect_name in c["effects"])]
+
+
+def parse_baselines(cfg):
+    out = []
+    for b in cfg.get("baselines") or []:
+        script = b.get("script", b["name"])
+        path = BASELINE_SCRIPTS.get(script, script if os.path.isabs(script) else os.path.join(ROOT, script))
+        out.append({"name": str(b["name"]), "script": path,
+                    "effects": list(b["effects"]) if b.get("effects") else None,
+                    "need_gb": float(b.get("need_gb", 8))})
+    return out
+
+
+def scene_tags(cfg):
+    return [s["tag"] for s in cfg.get("scenes") or []]
+
+
+def select_scene(cfg, tag=None):
+    """Resolve ``scenes:`` (several scenes in one config) to a single-scene config."""
+    scenes = cfg.get("scenes")
+    if not scenes:
+        if tag is not None:
+            raise ValueError("--scene given but the config has no 'scenes:' list")
+        return cfg
+    if tag is None:
+        raise ValueError(f"config has scenes {scene_tags(cfg)}: pass --scene TAG")
+    sc = next((s for s in scenes if s["tag"] == tag), None)
+    if sc is None:
+        raise ValueError(f"unknown scene tag {tag!r} (have {scene_tags(cfg)})")
+    out = copy.deepcopy(cfg)
+    out.pop("scenes")
+    out["scene"] = dict(cfg.get("scene") or {}, **{k: v for k, v in sc.items() if k not in ("tag", "resources")})
+    out["resources"] = dict(cfg.get("resources") or {}, **(sc.get("resources") or {}))
+    out["name"] = f"{cfg['name']}_{tag}"
+    return out
+
+
+def _canon(x):
+    if isinstance(x, float):
+        return float(f"{x:.7g}")
+    if isinstance(x, dict):
+        return {k: _canon(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_canon(v) for v in x]
+    return x
+
+
+def _norm_path(p):
+    return os.path.normpath(p if os.path.isabs(p) else os.path.join(ROOT, p))
+
+
+def reference_key(scene, job):
+    """Everything that determines a reference image (not its name); floats to 7 digits."""
+    d = {k: v for k, v in job.items() if k != "name"}
+    d["reference"] = {"samples": int((job.get("reference") or {}).get("samples", 256))}
+    d["_scene"] = [_norm_path(scene["model_path"]), _norm_path(scene["camera_path"]), int(scene["width"])]
+    return json.dumps(_canon(d), sort_keys=True)
+
+
+def reuse_references(run, sources, verbose=True):
+    """Symlink identical reference renders of earlier runs into <run>/ref (``reference_from``).
+
+    A reference is reused only when ``reference_key`` matches exactly; render_reference.py's
+    --skip-existing then skips it. Returns {our name: source pfm}; the mapping is also
+    written to <run>/ref/reused.json. Idempotent."""
+    if not sources:
+        return {}
+    with open(os.path.join(run, "jobs_ref.json")) as f:
+        own = json.load(f)
+    ref_dir = os.path.join(run, "ref")
+    os.makedirs(ref_dir, exist_ok=True)
+    index = {}
+    for src in sources:
+        sdir = _norm_path(src)
+        jp = os.path.join(sdir, "jobs_ref.json")
+        if not os.path.exists(jp):
+            if verbose:
+                print(f"reference_from: {sdir} has no jobs_ref.json, skipped")
+            continue
+        with open(jp) as f:
+            sj = json.load(f)
+        for j in sj["jobs"]:
+            if os.path.exists(os.path.join(sdir, "ref", j["name"] + ".pfm")):
+                index.setdefault(reference_key(sj["scene"], j), (sdir, j["name"]))
+    done = {}
+    for j in own["jobs"]:
+        name = j["name"]
+        hit = index.get(reference_key(own["scene"], j))
+        if hit is None:
+            continue
+        sdir, sname = hit
+        if os.path.abspath(sdir) == os.path.abspath(run):
+            continue
+        sref = os.path.join(sdir, "ref")
+        files = [(sname + ".pfm", name + ".pfm"), (sname + ".png", name + ".png"),
+                 (sname + "_ref.json", name + "_ref.json")]
+        files += [(os.path.basename(p), name + os.path.basename(p)[len(sname):])
+                  for p in glob.glob(os.path.join(sref, sname + "_n*.pfm"))]
+        for a_, b_ in files:
+            src_p, dst_p = os.path.join(sref, a_), os.path.join(ref_dir, b_)
+            if os.path.exists(src_p) and not os.path.lexists(dst_p):
+                os.symlink(os.path.abspath(src_p), dst_p)
+        done[name] = os.path.join(sref, sname + ".pfm")
+    if done:
+        rp = os.path.join(ref_dir, "reused.json")
+        prev = {}
+        if os.path.exists(rp):
+            with open(rp) as f:
+                prev = json.load(f)
+        prev.update(done)
+        with open(rp, "w") as f:
+            json.dump(prev, f, indent=1)
+    if verbose:
+        print(f"reference_from: reused {len(done)} of {len(own['jobs'])} references")
+    return done
 
 
 def resolve_paths(scene):
@@ -127,9 +320,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--out", default=None, help="run directory (default runs/<name>)")
+    ap.add_argument("--scene", default=None, help="scene tag of a config with a 'scenes:' list")
+    ap.add_argument("--reference-from", default=None,
+                    help="comma separated run dirs; replaces the config's reference_from")
     a = ap.parse_args(argv)
     with open(a.config) as f:
-        cfg = yaml.safe_load(f)
+        cfg = select_scene(yaml.safe_load(f), a.scene)
     name = cfg["name"]
     run = a.out or os.path.join(ROOT, "runs", name)
     os.makedirs(run, exist_ok=True)
@@ -147,6 +343,10 @@ def main(argv=None):
     ref_cfg = cfg.get("reference") or {}
     effects = cfg.get("effects") or [{"name": "pinhole"}]
     variants = cfg.get("variants") or [{"name": "ours"}]
+    methods = parse_methods(cfg)
+    crops = parse_crops(cfg)
+    baselines = parse_baselines(cfg)
+    ref_from = a.reference_from.split(",") if a.reference_from else list(cfg.get("reference_from") or [])
 
     need_depth = any(("dof" in e) or ("motion" in e) for e in effects)
     xyz = op = None
@@ -155,6 +355,7 @@ def main(argv=None):
         print(f"sampled {len(xyz)} of {n_total} Gaussians for depth statistics")
 
     jobs_gps, jobs_ref, pairs, resolved = [], [], [], {}
+    jobs_base = {b["name"]: [] for b in baselines}
     gps_dir = os.path.join(run, "gps")
     ref_dir = os.path.join(run, "ref")
     seed = 0
@@ -162,6 +363,8 @@ def main(argv=None):
         cam = gps_camera(entries[ci], width, size_from=entries[0])
         depths, weights = (visible_depths(xyz, op, cam) if need_depth else (np.array([]), np.array([])))
         for eff in effects:
+            if eff.get("cameras") is not None and ci not in [int(c) for c in eff["cameras"]]:
+                continue
             fields, rec = resolve_effect(eff, cam, depths, weights)
             ref_name = f"{name}_c{ci:03d}_{eff['name']}"
             resolved[ref_name] = rec
@@ -170,35 +373,70 @@ def main(argv=None):
             if "background" in cfg:
                 rj["background"] = cfg["background"]
             jobs_ref.append(rj)
+            pair_crops = crops_for(crops, ci, eff["name"])
+            num_rec = {k: v for k, v in rec.items() if isinstance(v, (int, float))}
+            blurred = ("dof" in fields) or ("motion" in fields)
+            # methods only matter for blurred effects; a pinhole effect keeps one job (headless default)
+            eff_methods = methods if (methods and blurred) else [None]
             for var in variants:
-                for frames in frames_list:
-                    seed += 1
-                    gname = f"{ref_name}_{var['name']}_f{int(frames)}"
-                    gj = {"name": gname, "camera_index": ci, "frames": int(frames),
-                          "warmup_frames": int(gps["warmup_frames"]), "seed": seed,
-                          "supersampling_factor": int(var.get("supersampling_factor", gps["supersampling_factor"])),
-                          "occlusion_culling": bool(var.get("occlusion_culling", gps["occlusion_culling"])),
-                          "hierarchical_culling": bool(var.get("hierarchical_culling", gps["hierarchical_culling"])),
-                          "reduce_point_count": bool(var.get("reduce_point_count", gps["reduce_point_count"])),
-                          "scale_alpha_cutoff": bool(var.get("scale_alpha_cutoff", gps["scale_alpha_cutoff"])),
-                          "save_depth": bool(gps["save_depth"]), "save_png": bool(gps["save_png"]),
-                          "profile_stages": True}
-                    gj.update(copy.deepcopy(fields))
-                    if "coc_max_px" in var and "dof" in gj:
-                        gj["dof"]["coc_max_px"] = float(var["coc_max_px"])
-                    if "motion_max_px" in var and "motion" in gj:
-                        gj["motion"]["motion_max_px"] = float(var["motion_max_px"])
-                    if var.get("disable_dof") and "dof" in gj:
-                        gj.pop("dof")
-                    if "background" in cfg:
-                        gj["background"] = cfg["background"]
-                    jobs_gps.append(gj)
-                    spp = int(frames) * int(gps["samples_per_pixel"])
-                    pairs.append({"test": os.path.join(gps_dir, gname + ".pfm"),
-                                  "ref": os.path.join(ref_dir, ref_name + ".pfm"),
-                                  "meta": {"config": name, "camera": ci, "effect": eff["name"],
-                                           "variant": var["name"], "frames": int(frames), "spp": spp,
-                                           **{k: v for k, v in rec.items() if isinstance(v, (int, float))}}})
+                for meth in eff_methods:
+                    for frames in frames_list:
+                        seed += 1
+                        mtag = f"_{meth['name']}" if meth else ""
+                        gname = f"{ref_name}_{var['name']}{mtag}_f{int(frames)}"
+                        gj = {"name": gname, "camera_index": ci, "frames": int(frames),
+                              "warmup_frames": int(gps["warmup_frames"]), "seed": seed,
+                              "supersampling_factor": int(var.get("supersampling_factor", gps["supersampling_factor"])),
+                              "occlusion_culling": bool(var.get("occlusion_culling", gps["occlusion_culling"])),
+                              "hierarchical_culling": bool(var.get("hierarchical_culling", gps["hierarchical_culling"])),
+                              "reduce_point_count": bool(var.get("reduce_point_count", gps["reduce_point_count"])),
+                              "scale_alpha_cutoff": bool(var.get("scale_alpha_cutoff", gps["scale_alpha_cutoff"])),
+                              "save_depth": bool(gps["save_depth"]), "save_png": bool(gps["save_png"]),
+                              "profile_stages": True}
+                        gj.update(copy.deepcopy(fields))
+                        if meth:
+                            gj.update(meth["fields"])
+                        if "coc_max_px" in var and "dof" in gj:
+                            gj["dof"]["coc_max_px"] = float(var["coc_max_px"])
+                        if "motion_max_px" in var and "motion" in gj:
+                            gj["motion"]["motion_max_px"] = float(var["motion_max_px"])
+                        if var.get("disable_dof") and "dof" in gj:
+                            gj.pop("dof")
+                        if "background" in cfg:
+                            gj["background"] = cfg["background"]
+                        jobs_gps.append(gj)
+                        spp = int(frames) * int(gps["samples_per_pixel"])
+                        meta = {"config": name, "camera": ci, "effect": eff["name"],
+                                "variant": var["name"], "frames": int(frames), "spp": spp}
+                        if methods is not None:
+                            meta.update({"method": meth["name"] if meth else DEFAULT_METHOD,
+                                         "method_kind": meth["kind"] if meth else "",
+                                         "interleave": meth["interleave"] if meth else ""})
+                        meta.update(num_rec)
+                        pair = {"test": os.path.join(gps_dir, gname + ".pfm"),
+                                "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
+                        if meth:
+                            pair["expect"] = dict(meth["fields"])  # checked against the GPS JSON echo
+                        if pair_crops:
+                            pair["crops"] = pair_crops
+                        pairs.append(pair)
+            for b in baselines:
+                use = (eff["name"] in b["effects"]) if b["effects"] is not None else ("dof" in fields)
+                if not use:
+                    continue
+                jobs_base[b["name"]].append(copy.deepcopy(rj))
+                meta = {"config": name, "camera": ci, "effect": eff["name"], "variant": "baseline",
+                        "frames": 1, "spp": 1}
+                if methods is not None:
+                    meta.update({"method": b["name"], "method_kind": "baseline", "interleave": ""})
+                else:
+                    meta["variant"] = b["name"]
+                meta.update(num_rec)
+                pair = {"test": os.path.join(run, f"baseline_{b['name']}", ref_name + ".pfm"),
+                        "ref": os.path.join(ref_dir, ref_name + ".pfm"), "meta": meta}
+                if pair_crops:
+                    pair["crops"] = pair_crops
+                pairs.append(pair)
 
     scene_block = {"model_path": mp, "camera_path": cam_path, "width": width,
                    "samples_per_pixel": int(gps["samples_per_pixel"])}
@@ -206,12 +444,32 @@ def main(argv=None):
         json.dump({"scene": scene_block, "jobs": jobs_gps}, f, indent=1)
     with open(os.path.join(run, "jobs_ref.json"), "w") as f:
         json.dump({"scene": scene_block, "jobs": jobs_ref}, f, indent=1)
+    man_baselines = []
+    for b in baselines:
+        if not jobs_base[b["name"]]:
+            continue
+        jp = os.path.join(run, f"jobs_baseline_{b['name']}.json")
+        with open(jp, "w") as f:
+            json.dump({"scene": scene_block, "jobs": jobs_base[b["name"]]}, f, indent=1)
+        man_baselines.append({"name": b["name"], "script": b["script"], "jobs": jp, "need_gb": b["need_gb"],
+                              "out_dir": os.path.join(run, f"baseline_{b['name']}")})
+    man = {"config": os.path.abspath(a.config), "gps_dir": gps_dir, "ref_dir": ref_dir,
+           "scene": scene_block, "pairs": pairs}
+    if methods is not None:
+        man["methods"] = [{"name": m["name"], **m["fields"]} for m in methods]
+    if man_baselines:
+        man["baselines"] = man_baselines
+    if ref_from:
+        man["reference_from"] = ref_from
     with open(os.path.join(run, "manifest.json"), "w") as f:
-        json.dump({"config": os.path.abspath(a.config), "gps_dir": gps_dir, "ref_dir": ref_dir,
-                   "scene": scene_block, "pairs": pairs}, f, indent=1)
+        json.dump(man, f, indent=1)
     with open(os.path.join(run, "resolved.json"), "w") as f:
         json.dump(resolved, f, indent=1)
-    print(f"{len(jobs_gps)} GPS jobs, {len(jobs_ref)} reference jobs -> {run}")
+    nb = sum(len(v) for v in jobs_base.values())
+    print(f"{len(jobs_gps)} GPS jobs, {len(jobs_ref)} reference jobs"
+          + (f", {nb} baseline jobs" if nb else "") + f" -> {run}")
+    if ref_from:
+        reuse_references(run, ref_from)
     return run
 
 

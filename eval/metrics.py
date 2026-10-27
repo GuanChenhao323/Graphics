@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(ROOT, "reference"))
 from image_io import read_image, srgb_to_linear  # noqa: E402
 
 _LPIPS = None
+DEFAULT_METHOD = "default"   # method label of configs without ``methods:`` (headless default)
 
 
 def psnr(a, b, data_range=1.0):
@@ -81,16 +82,32 @@ def compare(test, ref, space="display", use_lpips=True, use_flip=True):
     return out
 
 
-def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=True):
+def _echo(g, key):
+    """A job field echoed by gps_headless into its per-job JSON (top level or under 'settings')."""
+    if key in g:
+        return g[key]
+    s = g.get("settings")
+    return s.get(key) if isinstance(s, dict) else None
+
+
+def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=True, crop_rows=None):
+    """One row per manifest pair with both images present.
+
+    Every row has a ``method`` column (``default`` for configs without ``methods:``). Pairs
+    with an ``expect`` block (method fan-out) are checked against the GPS JSON echo; the echoed
+    values go to ``method_echo`` / ``interleave_echo`` and a mismatch is reported (a GPS binary
+    without patch 0007 ignores the fields and would render every method identically)."""
     with open(manifest_path) as f:
         man = json.load(f)
     rows = []
+    warned = set()
     for e in man["pairs"]:
         tp, rp = e["test"], e["ref"]
         if not (os.path.exists(tp) and os.path.exists(rp)):
             continue
         m = compare(read_image(tp), read_image(rp), space, use_lpips, use_flip)
         row = dict(e.get("meta", {}))
+        row.setdefault("method", DEFAULT_METHOD)
         row.update({"test": os.path.basename(tp), "ref": os.path.basename(rp)})
         row.update(m)
         gps_json = os.path.splitext(tp)[0] + ".json"
@@ -101,6 +118,20 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
                         "points_mean": g.get("points_mean")})
             for k, v in (g.get("stage_ms_mean") or {}).items():
                 row[f"stage_{k}_ms"] = v
+            exp = e.get("expect")
+            if exp:
+                row["method_echo"] = _echo(g, "method")
+                row["interleave_echo"] = _echo(g, "interleave")
+                bad = [k for k, v in exp.items() if _echo(g, k) is not None and _echo(g, k) != v]
+                missing = [k for k in exp if _echo(g, k) is None]
+                if bad and "bad" not in warned:
+                    warned.add("bad")
+                    print(f"WARNING: {os.path.basename(gps_json)}: GPS echoed {[(k, _echo(g, k)) for k in bad]}, "
+                          f"job asked for {exp}")
+                if missing and "missing" not in warned:
+                    warned.add("missing")
+                    print(f"WARNING: {os.path.basename(gps_json)} does not echo {missing}: is gps_headless "
+                          "built with patch 0007? (methods may all have rendered the default)")
         rows.append(row)
     return rows
 

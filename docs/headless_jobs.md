@@ -36,6 +36,8 @@ fine too.
                    "offset_open": [..], "offset_close": [0,0,0]},
         "motion_max_px": 256                    // screen motion clamp in output pixels (GPS only)
       },
+      "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
+      "interleave": 4,                          // R in {1, 2, 4}, only with "interleaved"; optional
       "reference": {"samples": 256}             // used by render_reference.py only
     }
   ]
@@ -55,12 +57,24 @@ Semantics
   once from camera 0, the field of view from each job's camera (GPS's rule).
 * Under motion blur GPS bypasses BVH culling; the JSON report's `hierarchical_culling` is the
   effective value.
+* `method` / `interleave` (plan v2, `docs/plan_v2_interleaved.md` Sec. 2 and 4.1) select how
+  `dof` / `motion` are rendered: `"interleaved"` = interleaved lens/shutter sampling with
+  R^2 samples per frame (`interleave` R = 1 is the shared-sample estimator, default R = 4);
+  `"moment"` = the v1 per-Gaussian moment-matched blur (baseline; `interleave` must be
+  absent). Both fields are optional: a job without them uses the headless default
+  (interleaved, R = 4, once patch 0007 is applied; the v1 path before it). They have no
+  effect on a job without `dof` / `motion`. The GPS per-job JSON echoes both values;
+  `eval/metrics.py` copies the echo into `method_echo` / `interleave_echo` and warns when
+  the echo is missing or differs from the job (binary without patch 0007).
+  `eval/make_jobs.py` writes these fields only for configs with a `methods:` list
+  (`eval/configs/README.md`); older configs produce byte-identical job files.
+  `reference/render_reference.py` ignores both (the reference is method independent).
 * `save_depth` writes the nearest-point view distance of the *last* frame (not averaged);
   background pixels hold the far plane (10000).
 * Outputs per job (`--out-dir`): `<name>.pfm` (float RGB, PFM row order = bottom-up),
   `<name>.png` (8 bit, top-down), `<name>.json` (GPS: `wall_ms`, `gpu_ms` per frame and
   medians, `stage_ms_mean` {preprocess, distribute, splat, resolve}, `points_mean`,
-  `gpu_mem_used_mb`, settings echo); `run_summary.json` for the whole run. The reference
+  `gpu_mem_used_mb`, settings echo incl. `method` / `interleave`); `run_summary.json` for the whole run. The reference
   writes `<name>.pfm/.png`, `<name>_ref.json` and, with `--checkpoints`, `<name>_n<k>.pfm`.
 
 Command lines
