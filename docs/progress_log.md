@@ -4,6 +4,18 @@
 
 ---
 
+## 2026-10-27（PDT 凌晨，SSH agent）— patch 0009 上 GPU、E4、E8 画质随帧数变化、实验总记录
+
+详见 [`docs/daily/2026-10-27.md`](daily/2026-10-27.md) §12–17；完整的实验记录在 [`docs/experiments_record.md`](experiments_record.md)。
+
+- 0009：寄存器正常；R=2 / 针孔：景深 1.15–1.31，相机运动 1.28–1.37（0008 是 1.5–2.0）。PFM 开/关压缩不是逐字节一致，经 `-fmad=false` 验证是 FMA 合并造成的。Nsight 没有权限可用。
+- E4（0009）：R=2 开销与规模无关，dof16 1.19–1.26，mbcam48 1.26–1.34。
+- E8 256/1024 帧：r2 的 SSIM（256 帧）和 LPIPS（1024 帧）反超有偏基线；moment 停在偏差上。
+- 论文图：`results/paper_figs/`（整幅画面加误差图）；E2 用 0008 数据重新生成。
+- E8 速度部分还在跑。
+
+---
+
 ## 2026-10-27 — patch 0009（warp 内协作压缩）合入 main，等 GPU A/B
 
 - 交错 kernel 新增第三个模板参数 `COMPACT`（默认开，`interleave_compaction` 开关可 A/B；R=1 始终用非压缩路径）。每 lane 对两次抽样做类判定得命中掩码；warp 内 popc + shfl_up 扫描得到密集命中队列；按 32 为一轮，每 lane 取第 j 个命中，shuffle 源 lane 的 q0 与命中位，从共享内存读该 Gaussian 的常量（每线程写一行、奇数步长避免 bank 冲突），执行与 0008 完全相同的溅射体。

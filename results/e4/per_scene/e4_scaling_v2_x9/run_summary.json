@@ -1,0 +1,506 @@
+[
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.42086410522461,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c000_pinhole_ours_f32",
+    "points_mean": 52912751.5
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.6812162399292,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c000_dof16_ours_r2_f32",
+    "points_mean": 55562264.53125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 14.106368064880371,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c000_dof16_ours_r4_f32",
+    "points_mean": 56156127.46875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.664480209350586,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c000_dof16_ours_moment_f32",
+    "points_mean": 43046504.84375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 13.110976219177246,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c000_mbcam48_ours_r2_f32",
+    "points_mean": 55919929.03125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 14.469632148742676,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c000_mbcam48_ours_r4_f32",
+    "points_mean": 55920499.65625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.360608100891113,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c000_mbcam48_ours_moment_f32",
+    "points_mean": 41993624.8125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.272671699523926,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c025_pinhole_ours_f32",
+    "points_mean": 51501824.5625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.540575981140137,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c025_dof16_ours_r2_f32",
+    "points_mean": 56063844.40625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 14.045184135437012,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c025_dof16_ours_r4_f32",
+    "points_mean": 57264374.625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.375904083251953,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c025_dof16_ours_moment_f32",
+    "points_mean": 44483065.25
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.893823623657227,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c025_mbcam48_ours_r2_f32",
+    "points_mean": 53692000.9375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 14.157695770263672,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c025_mbcam48_ours_r4_f32",
+    "points_mean": 53692219.5625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.928640365600586,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c025_mbcam48_ours_moment_f32",
+    "points_mean": 40719698.03125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.087488174438477,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c050_pinhole_ours_f32",
+    "points_mean": 62555686.09375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 13.593600273132324,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c050_dof16_ours_r2_f32",
+    "points_mean": 70838464.71875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 15.899616241455078,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c050_dof16_ours_r4_f32",
+    "points_mean": 72768866.71875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.90505599975586,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c050_dof16_ours_moment_f32",
+    "points_mean": 56776987.09375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 13.790656089782715,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c050_mbcam48_ours_r2_f32",
+    "points_mean": 67124249.25
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 15.619872093200684,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c050_mbcam48_ours_r4_f32",
+    "points_mean": 67123772.3125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.34928035736084,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c050_mbcam48_ours_moment_f32",
+    "points_mean": 50196735.8125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.207808017730713,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c075_pinhole_ours_f32",
+    "points_mean": 31774046.59375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.662752151489258,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c075_dof16_ours_r2_f32",
+    "points_mean": 33306845.03125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.56060791015625,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c075_dof16_ours_r4_f32",
+    "points_mean": 33678384.875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.640416145324707,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c075_dof16_ours_moment_f32",
+    "points_mean": 25761635.0
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.886719703674316,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c075_mbcam48_ours_r2_f32",
+    "points_mean": 33416954.75
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.719488143920898,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c075_mbcam48_ours_r4_f32",
+    "points_mean": 33416920.625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.502624034881592,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c075_mbcam48_ours_moment_f32",
+    "points_mean": 24895845.875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.953791618347168,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c100_pinhole_ours_f32",
+    "points_mean": 42974638.125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.781888008117676,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c100_dof16_ours_r2_f32",
+    "points_mean": 44819589.5
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 11.962944030761719,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c100_dof16_ours_r4_f32",
+    "points_mean": 45164988.9375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.064064025878906,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c100_dof16_ours_moment_f32",
+    "points_mean": 34185534.21875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 11.451616287231445,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c100_mbcam48_ours_r2_f32",
+    "points_mean": 46704642.21875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.619808197021484,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c100_mbcam48_ours_r4_f32",
+    "points_mean": 46705069.96875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.988960266113281,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c100_mbcam48_ours_moment_f32",
+    "points_mean": 34206729.3125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.286591529846191,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c125_pinhole_ours_f32",
+    "points_mean": 37190827.53125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.063072204589844,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c125_dof16_ours_r2_f32",
+    "points_mean": 39776839.5
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 11.206879615783691,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c125_dof16_ours_r4_f32",
+    "points_mean": 40469748.625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.84000015258789,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c125_dof16_ours_moment_f32",
+    "points_mean": 30872009.125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.441823959350586,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c125_mbcam48_ours_r2_f32",
+    "points_mean": 39276915.375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 11.441375732421875,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c125_mbcam48_ours_r4_f32",
+    "points_mean": 39277214.65625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.573760032653809,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c125_mbcam48_ours_moment_f32",
+    "points_mean": 28848516.84375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.007391929626465,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c150_pinhole_ours_f32",
+    "points_mean": 41861744.65625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.97481632232666,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c150_dof16_ours_r2_f32",
+    "points_mean": 45856581.8125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.096575736999512,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c150_dof16_ours_r4_f32",
+    "points_mean": 46461456.65625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.0448637008667,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c150_dof16_ours_moment_f32",
+    "points_mean": 35876524.09375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 11.181568145751953,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c150_mbcam48_ours_r2_f32",
+    "points_mean": 43579307.46875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 12.187520027160645,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c150_mbcam48_ours_r4_f32",
+    "points_mean": 43579769.84375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 8.690048217773438,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c150_mbcam48_ours_moment_f32",
+    "points_mean": 31686944.84375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.673215866088867,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c175_pinhole_ours_f32",
+    "points_mean": 32669034.03125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.089216232299805,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c175_dof16_ours_r2_f32",
+    "points_mean": 35014557.4375
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.933152198791504,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c175_dof16_ours_r4_f32",
+    "points_mean": 35311622.21875
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.899295806884766,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c175_dof16_ours_moment_f32",
+    "points_mean": 26665840.90625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 9.40015983581543,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c175_mbcam48_ours_r2_f32",
+    "points_mean": 35621552.8125
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 10.25055980682373,
+    "interleave": 4,
+    "interleave_compaction": true,
+    "method": "interleaved",
+    "name": "e4_scaling_v2_x9_c175_mbcam48_ours_r4_f32",
+    "points_mean": 35622121.5625
+  },
+  {
+    "frame_sampler": "ld_fixed_jitter",
+    "gpu_ms_median": 7.806335926055908,
+    "interleave": 2,
+    "interleave_compaction": true,
+    "method": "moment",
+    "name": "e4_scaling_v2_x9_c175_mbcam48_ours_moment_f32",
+    "points_mean": 26136991.78125
+  }
+]
