@@ -15,6 +15,15 @@
 
 ---
 
+## 2026-10-27 — E8 完整基线集管线合入 main（CPU 验证，未跑 GPU）
+
+- 报告主表的基线改为公开方法：3DGS 针孔、GPS 针孔、3DGS 累积缓冲 N=16/64、3DGS + DOF-GS 式 CoC（已补运动模糊）、GPS + 后处理景深、GPS + v1 矩匹配（消融）、GPS + 交错 R=2（ours）/R=4。定义见 `docs/plan_v2_interleaved.md` §5.1。
+- 新增：`eval/tools/time_gsplat.py`（gsplat 侧计时，CUDA event 中位数 + 峰值显存，OOM 记录为状态而非崩溃）、`eval/baselines/blur_model.py`、`eval/configs/e8_baselines.yaml`（画质部分 bicycle 3 相机 dof16/mbcam48 64 帧 + crop；速度部分 x1/x4/x9/x16 + truck 8 相机 32 帧）、`eval/plots.py e8_table` → `results/e8/main_table.{md,csv}` 与 `main_figure.png`、`scripts/run_e8.sh --quality-only|--speed-only|--table-only`。计时协议写在 `docs/headless_jobs.md`「E8 timing protocol」（每行「一帧」的定义不同，表里必须注明）。
+- 已知近似：DOF-GS 式基线的 3D 协方差提升只在光轴上与 §3 公式精确一致；98M 高斯时它的 OOM 点部分来自基线自身的显存占用；后处理景深的深度来自 gsplat 而非 GPS。
+- **SSH agent 下一步**：`scripts/run_e8.sh --quality-only` 现在可跑（复用 E1/E3/T4/mb_ablation 的参考图，需设 `T4_RUN/MB_RUN/E1_RUN/E3_RUN`）；`--speed-only` 等 0008 计时结论后跑；然后 `--table-only` 出主表。
+
+---
+
 ## 2026-10-27 — patch 0008 合入 main（kernel 拆分 + 帧间低差异采样），等 GPU 计时
 
 合并树 CPU 验证：8 个 patch 干净应用（0001–0007 逐字节不变）；clang 29/29；parity `--require-twin` 通过（三种采样器、多帧号 1200/1200 逐位一致）；`test_interleave_proto.py` 17/17；`test_pipeline_cpu.py` 通过。**未经 nvcc 编译与 GPU 计时。**
