@@ -40,8 +40,8 @@ effects:
     reference_samples: 128
 crops:                                               # = e3_multilayer_bias.yaml (derivation there);
   - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}       # crop metrics + E2 grids
-  - {name: white_object, camera: 50, rect: [870, 795, 1440, 1005]}
-  - {name: bike_frame, camera: 0, rect: [600, 240, 1260, 735]}
+  - {name: white_object, camera: 50, rect: [945, 840, 1365, 975]}
+  - {name: bike_frame, camera: 0, rect: [585, 270, 1230, 735]}
 methods:
   - {name: r1, method: interleaved, interleave: 1}
   - {name: r2, method: interleaved, interleave: 2}
