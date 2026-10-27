@@ -34,3 +34,6 @@ results/**/*.npy
 .idea/
 .DS_Store
 *.swp
+
+# local agent worktrees
+.claude/
