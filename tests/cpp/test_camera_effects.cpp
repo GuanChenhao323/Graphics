@@ -26,6 +26,16 @@
 //         (f) the FADD-based class test equals floor-then-class_of, and every accepted
 //             candidate lies in its class
 //         (g) the table is f * (a.x, -a.y) / t of make_samples_raw, zero / one past R*R
+//   test_camera_effects compaction    [patch 0009] host emulation of one 32-lane warp of the R >= 2
+//       splat kernel, patch 0008's per-lane accept loop vs the warp-compacted schedule (popc +
+//       shfl_up scan, rounds of 32, GpsDof::compact_source_lane / nth_set_bit / compact_pack, q0 taken
+//       from the source lane, splat constants read back from the GpsDof::CompactStage words):
+//         (h) nth_set_bit, popc32, compact_source_lane against brute force
+//         (i) the queue holds every (lane, draw, class) hit exactly once
+//         (j) both schedules produce the same multiset of splats (lane, draw, class, pixel, pass,
+//             depth | colour) for random frames / Gaussians, culled lanes, partial last warps and
+//             odd numbers of draws per thread; also prints splat-body rounds per draw
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -324,6 +334,405 @@ int run_selfcheck() {
 	return ok ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------------------------
+// [patch 0009] host emulation of one 32-lane warp of splatGaussianPointsKernelInterleaved<R >= 2,
+// MOTION, COMPACT>: patch 0008's per-lane accept loop vs the warp-compacted schedule (Phase A per
+// lane, popc + shfl_up scan, rounds of 32 hits, compact_source_lane / nth_set_bit / compact_pack, q0
+// "shuffled" from the source lane, splat constants read back from the CompactStage staging words).
+// Both schedules run the same splat body; the compacted one only sees what the kernel transports.
+// ---------------------------------------------------------------------------------------------
+
+constexpr int kDepthShift = 36; // DEPTH_SHIFT of GPS's config.h (COLOR_BITS)
+
+// stand-in for CudaMath::convert_view_depth (device only): any deterministic map works here
+uint64_t depth_word(const float z) {
+	const double d = std::fmin(std::fmax(static_cast<double>(z) * 1.0e5, 0.0), static_cast<double>((1ull << 28) - 1));
+	return static_cast<uint64_t>(d) << kDepthShift;
+}
+
+// CudaMath::gaussian_value (host copy; __expf -> expf)
+float gaussian_value_host(const glm::vec3& conic, const glm::vec2& d) {
+	const float sigma = -0.5f * (conic.x * d.x * d.x + conic.z * d.y * d.y) - conic.y * d.x * d.y;
+	if (sigma > 0.0f) return 0.0f;
+	return std::exp(sigma);
+}
+
+struct WFrame {
+	CameraEffectsParams p;
+	InterleaveSamples T;
+	int R, W, H, K, numPasses;
+	bool motion, dof;
+	float g_max, inv_zf;
+	glm::vec2 point(const int s, const glm::vec2& b, const float g, const glm::vec2& mot, const float zo, const float dz) const {
+		const float lx = T.lens_px_x[s], ly = T.lens_px_y[s], t = T.shutter[s];
+		if (motion && dof) return GpsDof::class_point<true, true>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
+		if (motion) return GpsDof::class_point<true, false>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
+		return GpsDof::class_point<false, true>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
+	}
+	int cls(const int x, const int y) const { return class_test(R, x, y); }
+};
+
+// one lane's Gaussian and the kernel's per-thread constants
+struct WLane {
+	bool valid = false;
+	float c0 = 0, c1 = 0, c2 = 0, g = 0, dz = 0, z_open = 0, opacity = 0;
+	glm::vec2 base{ 0.0f }, motion{ 0.0f }, ext{ 0.0f };
+	glm::vec3 conic{ 0.0f };
+	uint64_t color = 0, depth_close = 0;
+	std::vector<glm::vec2> xy; // this thread's draws in pcg2d order
+};
+
+struct SplatRec {
+	int lane, draw, s, x, y, pass;
+	uint64_t word;
+	bool operator<(const SplatRec& o) const {
+		if (lane != o.lane) return lane < o.lane;
+		if (draw != o.draw) return draw < o.draw;
+		if (s != o.s) return s < o.s;
+		if (x != o.x) return x < o.x;
+		if (y != o.y) return y < o.y;
+		if (pass != o.pass) return pass < o.pass;
+		return word < o.word;
+	}
+	bool operator==(const SplatRec& o) const {
+		return lane == o.lane && draw == o.draw && s == o.s && x == o.x && y == o.y && pass == o.pass && word == o.word;
+	}
+};
+
+glm::vec2 q0_of(const WLane& L, const glm::vec2& xy) {
+	return glm::vec2(L.base.x + L.c0 * xy.x, L.base.y + L.c1 * xy.x + L.c2 * xy.y);
+}
+
+uint32_t class_mask(const WFrame& F, const WLane& L, const glm::vec2& q0) {
+	uint32_t m = 0u;
+	for (int s = 0; s < F.R * F.R; ++s) {
+		const glm::vec2 q = F.point(s, q0, L.g, L.motion, L.z_open, L.dz);
+		m |= (F.cls(GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y)) == s ? 1u : 0u) << s;
+	}
+	return m;
+}
+
+// the splat body of the accept loop (patch 0008's splat_at after the class test), for explicit
+// Gaussian constants; returns true and fills rec if the candidate reaches the depth test / atomic
+bool splat_body(const WFrame& F, const int s, const glm::vec2& q0, const glm::vec2& base, const float g, const glm::vec2& mot,
+	const float zo, const float dz, const glm::vec2& ext, const glm::vec3& conic, const float opacity,
+	const uint64_t depth_close, const uint64_t color, const int pass, SplatRec& rec) {
+	const glm::vec2 q = F.point(s, q0, g, mot, zo, dz);
+	const int x = GpsDof::floor_to_int(q.x), y = GpsDof::floor_to_int(q.y);
+	const glm::vec2 m = F.point(s, base, g, mot, zo, dz);
+	glm::ivec2 bmin, bmax;
+	if (!GpsDof::tile_bounds(m - ext, m + ext, F.W, F.H, bmin, bmax)) return false;
+	if (x < bmin.x || x >= bmax.x || y < bmin.y || y >= bmax.y) return false;
+	const glm::vec2 delta(m - glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+	const float alpha = opacity * gaussian_value_host(conic, delta);
+	if (alpha < GPSDOF_ALPHA_CUTOFF) return false;
+	const uint64_t depth = F.motion ? depth_word(GpsDof::class_depth(F.T.shutter[s], zo, dz)) : depth_close;
+	rec.s = s; rec.x = x; rec.y = y; rec.pass = pass; rec.word = depth | color;
+	return true;
+}
+
+// patch 0008: every lane loops over its own accepted classes; the warp runs max_l popc(mask_l) bodies per draw
+void schedule_per_lane(const WFrame& F, const std::vector<WLane>& lanes, std::vector<SplatRec>& out, long long& rounds) {
+	const int T = F.numPasses * F.K;
+	for (int p = 0; p < T; ++p) {
+		int warp_max = 0;
+		for (int l = 0; l < 32; ++l) {
+			const WLane& L = lanes[l];
+			if (!L.valid) continue;
+			const glm::vec2 q0 = q0_of(L, L.xy[p]);
+			uint32_t acc = class_mask(F, L, q0);
+			warp_max = std::max(warp_max, GpsDof::popc32(acc));
+			while (acc) {
+				int s = 0;
+				while (!((acc >> s) & 1u)) ++s;
+				acc &= acc - 1u;
+				SplatRec r;
+				if (splat_body(F, s, q0, L.base, L.g, L.motion, L.z_open, L.dz, L.ext, L.conic, L.opacity, L.depth_close,
+					L.color, p / F.K, r)) {
+					r.lane = l; r.draw = p;
+					out.push_back(r);
+				}
+			}
+		}
+		rounds += warp_max;
+	}
+}
+
+// patch 0009: the kernel's compacted schedule, lane by lane in lock step
+template<int BITS>
+void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vector<SplatRec>& out, long long& rounds,
+	long long& rounds_b1, int& fail_queue) {
+	constexpr int B = GPSDOF_COMPACT_BATCH;
+	constexpr bool PACK = BITS <= 16;
+	const int N = F.R * F.R;
+	const int T = F.numPasses * F.K;
+	// staging (written once per thread), read back by consumers only through the words
+	const bool MOT = F.motion;
+	const int STRIDE = MOT ? GpsDof::CompactStage<true>::STRIDE : GpsDof::CompactStage<false>::STRIDE;
+	std::vector<uint32_t> stage(32 * STRIDE, 0xDEADBEEFu);
+	for (int l = 0; l < 32; ++l) {
+		const WLane& L = lanes[l];
+		if (!L.valid) continue;
+		uint32_t* st = &stage[l * STRIDE];
+		if (MOT) {
+			using ST = GpsDof::CompactStage<true>;
+			st[ST::BASE_X] = GpsDof::stage_word(L.base.x); st[ST::BASE_Y] = GpsDof::stage_word(L.base.y);
+			st[ST::MOTION_X] = GpsDof::stage_word(L.motion.x); st[ST::MOTION_Y] = GpsDof::stage_word(L.motion.y);
+			st[ST::Z_OPEN] = GpsDof::stage_word(L.z_open); st[ST::DZ] = GpsDof::stage_word(L.dz);
+			st[ST::EXT_X] = GpsDof::stage_word(L.ext.x); st[ST::EXT_Y] = GpsDof::stage_word(L.ext.y);
+			st[ST::CONIC_X] = GpsDof::stage_word(L.conic.x); st[ST::CONIC_Y] = GpsDof::stage_word(L.conic.y);
+			st[ST::CONIC_Z] = GpsDof::stage_word(L.conic.z); st[ST::OPACITY] = GpsDof::stage_word(L.opacity);
+			st[ST::COLOR_LO] = static_cast<uint32_t>(L.color); st[ST::COLOR_HI] = static_cast<uint32_t>(L.color >> 32);
+		}
+		else {
+			using ST = GpsDof::CompactStage<false>;
+			st[ST::BASE_X] = GpsDof::stage_word(L.base.x); st[ST::BASE_Y] = GpsDof::stage_word(L.base.y);
+			st[ST::G] = GpsDof::stage_word(L.g);
+			st[ST::DEPTH_HI] = static_cast<uint32_t>(L.depth_close >> 32);
+			st[ST::EXT_X] = GpsDof::stage_word(L.ext.x); st[ST::EXT_Y] = GpsDof::stage_word(L.ext.y);
+			st[ST::CONIC_X] = GpsDof::stage_word(L.conic.x); st[ST::CONIC_Y] = GpsDof::stage_word(L.conic.y);
+			st[ST::CONIC_Z] = GpsDof::stage_word(L.conic.z); st[ST::OPACITY] = GpsDof::stage_word(L.opacity);
+			st[ST::COLOR_LO] = static_cast<uint32_t>(L.color); st[ST::COLOR_HI] = static_cast<uint32_t>(L.color >> 32);
+		}
+	}
+	for (int p = 0; p < T; p += B) {
+		uint32_t mask[32];
+		glm::vec2 qa[32], qb[32];
+		int h1[2] = { 0, 0 }; // per-draw warp totals, for the B = 1 round count
+		for (int l = 0; l < 32; ++l) { // Phase A
+			const WLane& L = lanes[l];
+			mask[l] = 0u; qa[l] = qb[l] = glm::vec2(0.0f);
+			if (!L.valid) continue;
+			qa[l] = q0_of(L, L.xy[p]);
+			mask[l] = class_mask(F, L, qa[l]);
+			h1[0] += GpsDof::popc32(mask[l]);
+			if (B == 2 && p + 1 < T) {
+				qb[l] = q0_of(L, L.xy[p + 1]);
+				const uint32_t m = class_mask(F, L, qb[l]);
+				h1[1] += GpsDof::popc32(m);
+				mask[l] |= m << N;
+			}
+		}
+		rounds_b1 += (h1[0] + 31) / 32 + (h1[1] + 31) / 32;
+		// Phase B: popc + Hillis-Steele scan with __shfl_up_sync semantics (lane < d keeps its value)
+		int cnt[32], incl[32], excl[32];
+		for (int l = 0; l < 32; ++l) incl[l] = cnt[l] = GpsDof::popc32(mask[l]);
+		for (int d = 1; d < 32; d <<= 1) {
+			int nxt[32];
+			for (int l = 0; l < 32; ++l) nxt[l] = incl[l] + (l >= d ? incl[l - d] : 0);
+			std::memcpy(incl, nxt, sizeof(incl));
+		}
+		uint32_t packed[32];
+		for (int l = 0; l < 32; ++l) {
+			excl[l] = incl[l] - cnt[l];
+			packed[l] = mask[l];
+			if constexpr (PACK) packed[l] = GpsDof::compact_pack<BITS>(excl[l], mask[l]);
+		}
+		const int total = incl[31];
+		int sum = 0;
+		for (int l = 0; l < 32; ++l) sum += cnt[l];
+		if (sum != total) ++fail_queue;
+		std::vector<int> seen(32 * 32, 0); // (src lane, bit)
+		for (int r = 0; r < total; r += 32) {
+			++rounds;
+			for (int l = 0; l < 32; ++l) { // consumer lane l
+				const int j = r + l;
+				const int src = GpsDof::compact_source_lane(j, [&](const int k) { return incl[k]; });
+				int excl_src;
+				uint32_t mask_src;
+				if constexpr (PACK) GpsDof::compact_unpack<BITS>(packed[src], excl_src, mask_src);
+				else { mask_src = packed[src]; excl_src = excl[src]; }
+				const int bit = GpsDof::nth_set_bit<BITS>(mask_src, j - excl_src);
+				const int slot = bit / N, s = bit & (N - 1);
+				const glm::vec2 q0 = slot ? qb[src] : qa[src];
+				if (j >= total) continue;
+				if (src < 0 || src > 31 || !((mask[src] >> bit) & 1u) || seen[src * 32 + bit]++) { ++fail_queue; continue; }
+				const uint32_t* st = &stage[src * STRIDE];
+				glm::vec2 base, mot(0.0f), ext;
+				glm::vec3 conic;
+				float g = 0.0f, zo = 0.0f, dz = 0.0f, op;
+				uint64_t color, depth_close = 0;
+				if (MOT) {
+					using ST = GpsDof::CompactStage<true>;
+					base = glm::vec2(GpsDof::stage_float(st[ST::BASE_X]), GpsDof::stage_float(st[ST::BASE_Y]));
+					mot = glm::vec2(GpsDof::stage_float(st[ST::MOTION_X]), GpsDof::stage_float(st[ST::MOTION_Y]));
+					zo = GpsDof::stage_float(st[ST::Z_OPEN]); dz = GpsDof::stage_float(st[ST::DZ]);
+					ext = glm::vec2(GpsDof::stage_float(st[ST::EXT_X]), GpsDof::stage_float(st[ST::EXT_Y]));
+					conic = glm::vec3(GpsDof::stage_float(st[ST::CONIC_X]), GpsDof::stage_float(st[ST::CONIC_Y]), GpsDof::stage_float(st[ST::CONIC_Z]));
+					op = GpsDof::stage_float(st[ST::OPACITY]);
+					color = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
+				}
+				else {
+					using ST = GpsDof::CompactStage<false>;
+					base = glm::vec2(GpsDof::stage_float(st[ST::BASE_X]), GpsDof::stage_float(st[ST::BASE_Y]));
+					g = GpsDof::stage_float(st[ST::G]);
+					depth_close = static_cast<uint64_t>(st[ST::DEPTH_HI]) << 32;
+					ext = glm::vec2(GpsDof::stage_float(st[ST::EXT_X]), GpsDof::stage_float(st[ST::EXT_Y]));
+					conic = glm::vec3(GpsDof::stage_float(st[ST::CONIC_X]), GpsDof::stage_float(st[ST::CONIC_Y]), GpsDof::stage_float(st[ST::CONIC_Z]));
+					op = GpsDof::stage_float(st[ST::OPACITY]);
+					color = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
+				}
+				SplatRec rec;
+				if (splat_body(F, s, q0, base, g, mot, zo, dz, ext, conic, op, depth_close, color, (p + slot) / F.K, rec)) {
+					rec.lane = src; rec.draw = p + slot;
+					out.push_back(rec);
+				}
+			}
+		}
+		for (int l = 0; l < 32; ++l) // every hit consumed exactly once
+			for (int b = 0; b < BITS; ++b)
+				if (((mask[l] >> b) & 1u) && seen[l * 32 + b] != 1) ++fail_queue;
+	}
+}
+
+int run_compaction() {
+	std::mt19937 rng(9009);
+	std::uniform_real_distribution<float> U(0.0f, 1.0f);
+	std::normal_distribution<float> G(0.0f, 1.0f);
+	int fail_multiset = 0, fail_queue = 0, fail_bits = 0, n_warps = 0;
+	long long n_splats = 0, n_draws = 0;
+	// [scenario][0: per-lane loop, 1: compacted B, 2: compacted B = 1, 3: lower bound = any hit]
+	long long rounds[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
+	long long draws_sc[2] = { 0, 0 };
+
+	// nth_set_bit / compact_source_lane against brute force
+	for (int it = 0; it < 20000; ++it) {
+		const uint32_t m = static_cast<uint32_t>(rng());
+		const int c = GpsDof::popc32(m);
+		int ref = 0;
+		for (int b = 0; b < 32; ++b) ref += (m >> b) & 1u;
+		if (c != ref) ++fail_bits;
+		if (c == 0) continue;
+		const int r = static_cast<int>(rng() % static_cast<uint32_t>(c));
+		int k = -1, seen = -1;
+		while (seen < r) { ++k; seen += (m >> k) & 1u; }
+		if (GpsDof::nth_set_bit<32>(m, r) != k) ++fail_bits;
+		const uint32_t m8 = m & 0xFFu;
+		if (m8) {
+			const int r8 = static_cast<int>(rng() % static_cast<uint32_t>(GpsDof::popc32(m8)));
+			int k8 = -1, s8 = -1;
+			while (s8 < r8) { ++k8; s8 += (m8 >> k8) & 1u; }
+			if (GpsDof::nth_set_bit<8>(m8, r8) != k8) ++fail_bits;
+		}
+		int incl[32], acc = 0;
+		for (int l = 0; l < 32; ++l) { acc += static_cast<int>(rng() % 5u) * static_cast<int>(rng() % 2u); incl[l] = acc; }
+		if (acc == 0) continue;
+		const int j = static_cast<int>(rng() % static_cast<uint32_t>(acc));
+		int lref = 0;
+		while (incl[lref] <= j) ++lref;
+		if (GpsDof::compact_source_lane(j, [&](const int k2) { return incl[k2]; }) != lref) ++fail_bits;
+	}
+
+	for (int it = 0; it < 4000; ++it) {
+		const int scenario = it % 2;          // 0: mixed lanes, 1: one defocused Gaussian over the whole warp
+		CameraEffectsSettings s;
+		const int kind = (it / 2) % 4;        // 0, 1: DoF; 2: DoF + motion; 3: motion only
+		s.dof_enabled = kind != 3;
+		s.aperture_radius = 0.005f + 0.2f * U(rng);
+		s.focus_distance = 0.5f + 20.0f * U(rng);
+		s.coc_max_px = (it % 3 == 0) ? 0.0f : 8.0f + 120.0f * U(rng);
+		s.interleaved = true;
+		s.interleave_R = (it % 5 < 3) ? 2 : 4;
+		s.frame_sampler = (it / 3) % 3;
+		s.run_seed = static_cast<uint32_t>(it * 13u + 1u);
+		const float f = 400.0f + 3000.0f * U(rng);
+		WFrame F;
+		F.p = GpsDof::make_params(s, glm::vec2(f, 0.9f * f), 2);
+		glm::vec2 lens[GPSDOF_MAX_CLASSES];
+		float shut[GPSDOF_MAX_CLASSES];
+		GpsDof::make_samples(s, static_cast<uint32_t>(it * 7919u + 3u), static_cast<uint32_t>(it / 5), F.p, F.T, lens, shut);
+		F.R = F.p.R; F.W = 1600; F.H = 1100;
+		F.motion = kind >= 2;
+		F.dof = F.p.dof_enabled != 0;
+		F.g_max = GpsDof::defocus_g_max(F.p);
+		F.inv_zf = 1.0f / F.p.focus_distance;
+		const int Ks[3] = { 1, 2, 4 };
+		F.K = Ks[it % 3];
+		F.numPasses = 1 + static_cast<int>(rng() % 3u);
+		if (it % 7 == 0) { F.K = 4; F.numPasses = 1; } // the default (ss = 2, 1 spp)
+		const int T = F.K * F.numPasses;
+
+		// lanes: runs of lanes sharing a Gaussian (the workload distributor's layout), culled lanes,
+		// and a partial last warp (lanes >= n_active have idx >= numPoints)
+		std::vector<WLane> lanes(32);
+		const int n_active = (it % 4 == 1) ? 1 + static_cast<int>(rng() % 32u) : 32;
+		int l = 0;
+		while (l < 32) {
+			const int run = scenario == 1 ? 32 : 1 + static_cast<int>(rng() % 6u);
+			WLane L;
+			L.valid = (scenario == 1) || (rng() % 8u) != 0u;
+			const glm::vec2 p_close(800.0f + 300.0f * G(rng), 550.0f + 200.0f * G(rng));
+			const float z_close = (scenario == 0 && rng() % 4u == 0u) ? s.focus_distance : 0.3f + 30.0f * U(rng);
+			const glm::vec2 p_open = F.motion ? p_close + glm::vec2(30.0f * G(rng), 30.0f * G(rng)) : p_close;
+			const float z_open = F.motion ? std::fmax(0.2f, z_close + 1.0f * G(rng)) : z_close;
+			const float sx = 0.8f + 10.0f * U(rng), sy = 0.8f + 10.0f * U(rng), rho = -0.8f + 1.6f * U(rng);
+			const glm::vec3 cov(sx * sx, rho * sx * sy, sy * sy);
+			const float det = cov.x * cov.z - cov.y * cov.y;
+			L.c0 = std::sqrt(cov.x); L.c1 = cov.y / L.c0; L.c2 = std::sqrt(cov.z - L.c1 * L.c1);
+			L.base = F.motion ? p_open : p_close;
+			L.motion = F.motion ? p_close - p_open : glm::vec2(0.0f);
+			L.dz = F.motion ? z_close - z_open : 0.0f;
+			L.z_open = z_open;
+			L.g = (!F.motion && F.dof) ? GpsDof::defocus_g(F.inv_zf, z_close, F.g_max) : 0.0f;
+			const float inv_det = 1.0f / det;
+			L.conic = glm::vec3(cov.z * inv_det, -cov.y * inv_det, cov.x * inv_det);
+			L.ext = ext_of(cov);
+			L.opacity = 0.02f + 0.98f * U(rng);
+			L.color = (static_cast<uint64_t>(rng()) << 4 ^ static_cast<uint64_t>(rng())) & ((1ull << 36) - 1);
+			L.depth_close = depth_word(z_close);
+			for (int k = 0; k < run && l < 32; ++k, ++l) {
+				WLane Lk = L;
+				Lk.valid = L.valid && l < n_active;
+				Lk.xy.resize(T);
+				for (int p = 0; p < T; ++p) Lk.xy[p] = glm::vec2(G(rng), G(rng)); // each thread its own stream
+				lanes[l] = Lk;
+			}
+		}
+
+		std::vector<SplatRec> a, b;
+		long long r_lane = 0, r_c = 0, r_b1 = 0;
+		schedule_per_lane(F, lanes, a, r_lane);
+		const int BITS = F.R * F.R * GPSDOF_COMPACT_BATCH;
+		if (BITS == 4) schedule_compact<4>(F, lanes, b, r_c, r_b1, fail_queue);
+		else if (BITS == 8) schedule_compact<8>(F, lanes, b, r_c, r_b1, fail_queue);
+		else if (BITS == 16) schedule_compact<16>(F, lanes, b, r_c, r_b1, fail_queue);
+		else schedule_compact<32>(F, lanes, b, r_c, r_b1, fail_queue);
+		std::sort(a.begin(), a.end());
+		std::sort(b.begin(), b.end());
+		if (!(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()))) ++fail_multiset;
+		// lower bound: one body per draw that has any hit in the warp (diag 1's cost)
+		long long r_lb = 0;
+		for (int p = 0; p < T; ++p) {
+			bool any = false;
+			for (int k = 0; k < 32 && !any; ++k)
+				if (lanes[k].valid && class_mask(F, lanes[k], q0_of(lanes[k], lanes[k].xy[p]))) any = true;
+			r_lb += any ? 1 : 0;
+		}
+		if (F.R == 2) {
+			rounds[scenario][0] += r_lane; rounds[scenario][1] += r_c; rounds[scenario][2] += r_b1; rounds[scenario][3] += r_lb;
+			draws_sc[scenario] += T;
+		}
+		n_splats += static_cast<long long>(a.size());
+		n_draws += T;
+		++n_warps;
+	}
+	std::printf("(h) nth_set_bit / popc32 / compact_source_lane vs brute force: %d mismatches\n", fail_bits);
+	std::printf("(i) compacted queue: hits lost / duplicated / scan errors: %d\n", fail_queue);
+	std::printf("(j) warps whose compacted splat multiset (lane, draw, class, pixel, pass, depth|colour) differs from "
+		"patch 0008's per-lane loop: %d / %d (%lld splats, %lld draws per lane in total)\n", fail_multiset, n_warps, n_splats, n_draws);
+	const char* names[2] = { "mixed lanes (runs of 1-6 lanes per Gaussian, culled lanes, partial warps)",
+		"one defocused Gaussian per warp" };
+	for (int sc = 0; sc < 2; ++sc) {
+		const double d = static_cast<double>(draws_sc[sc]);
+		std::printf("    R=2 %s: splat-body rounds per draw: per-lane loop %.3f, compacted B=%d %.3f, B=1 %.3f, "
+			"lower bound (any hit) %.3f\n", names[sc], rounds[sc][0] / d, GPSDOF_COMPACT_BATCH, rounds[sc][1] / d,
+			rounds[sc][2] / d, rounds[sc][3] / d);
+	}
+	const bool ok = fail_bits == 0 && fail_queue == 0 && fail_multiset == 0;
+	std::printf("compaction %s\n", ok ? "PASS" : "FAIL");
+	return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -335,6 +744,7 @@ int main(int argc, char** argv) {
 	if (mode == "shifted") return run_shifted();
 	if (mode == "class") return run_class();
 	if (mode == "selfcheck") return run_selfcheck();
+	if (mode == "compaction") return run_compaction();
 	std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
 	return 2;
 }

@@ -423,6 +423,12 @@ def main():
     print("  " + out.stdout.strip().replace("\n", "\n  "))
     ok &= out.returncode == 0
 
+    # [patch 0009] warp-compacted schedule == per-lane loop (host-emulated 32-lane warp)
+    out = subprocess.run([exe, "compaction"], capture_output=True, text=True)
+    print("warp-compaction schedule check (host emulation):")
+    print("  " + out.stdout.strip().replace("\n", "\n  "))
+    ok &= out.returncode == 0
+
     print("ALL PARITY CHECKS PASSED" if ok else "SOME PARITY CHECKS FAILED")
     return 0 if ok else 1
 
