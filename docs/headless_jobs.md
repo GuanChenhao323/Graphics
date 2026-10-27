@@ -29,12 +29,12 @@ fine too.
 
       "dof": {"aperture_radius": 0.05,          // thin-lens radius A, world units
               "focus_distance": 4.0,            // z_f, view depth of the focal plane
-              "coc_max_px": 64},                // CoC clamp in output pixels (GPS only)
+              "coc_max_px": 0},                 // CoC clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default (0 since 0010)
       "motion": {
         "shutter_open_camera_index": 3,         // or "shutter_open_camera": {"position":..,"rotation":..}
         "object": {"aabb_min": [..], "aabb_max": [..],        // Gaussians whose stored mean is inside move
                    "offset_open": [..], "offset_close": [0,0,0]},
-        "motion_max_px": 256                    // screen motion clamp in output pixels (GPS only)
+        "motion_max_px": 0                      // screen motion clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default (0 since 0010)
       },
       "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
       "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional (default 2 since 0008)
@@ -114,6 +114,32 @@ Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's fiel
 
 - `"interleave_compaction": true | false` — default `true` (`--no-interleave-compaction` or `--interleave-compaction 0` sets the default for all jobs). `true` runs the warp-compacted R ≥ 2 splat kernel, `false` patch 0008's per-lane accept loop. Both produce the same splats (same draws, classes, pixels, depths and colours; only the order of the atomics differs), so with the default unbiased splatting (`atomicMin`) the PFMs should be bit-identical; the switch exists for A/B timing. Ignored for R = 1, `moment` and pinhole jobs.
 - Report fields added: `interleave_compaction` (the setting) and `compacted_kernel` (true iff the compacted kernel ran: interleaved, an effect on, R ≥ 2, compaction on); `effects` and `run_summary.json` also carry `interleave_compaction`.
+
+## Patch 0010: unclamped defaults
+
+- `dof.coc_max_px` and `motion.motion_max_px` now default to **0 = no clamp** (they were 64 and 256, the
+  CLI defaults that a job without the field inherited). This is the thin-lens / shutter integral the
+  reference computes (`reference/render_reference.py` never clamps), for every method (`interleaved`
+  and `moment`).
+- `0`, a negative value and `null` mean no clamp. An absent field means the run default, which is
+  also no clamp unless `--coc-max` / `--motion-max` is given. A positive value clamps as
+  before: the CoC radius in output pixels (`interleaved`: |1/z_f − 1/z| ≤ c_max / (max(f) A), the
+  same bound as v1), and the screen motion length in output pixels (`interleaved`: the 3D segment is
+  shortened towards shutter close, so the depth change is scaled too).
+- `--coc-max px` / `--motion-max px` still set the default for every job of a run (and the viewer's
+  start value); the viewer's sliders show "no clamp" at 0.
+- The report's `effects` echo the effective values (0 = no clamp).
+- Jobs that set the fields explicitly keep their clamp. Interleaved jobs still change in isolated
+  pixels, from the FMA pinning (`docs/gps_notes.md`, "Patch 0010"). `eval/make_jobs.py` writes
+  `coc_max_px` for every DoF job, using 64 when the effect definition omits it, so a config gets the
+  unclamped behaviour only with an explicit `coc_max_px: 0`. `motion_max_px` is written only if the
+  effect sets it, so motion jobs without it change from 256 to no clamp with a 0010 binary.
+- Baselines: `eval/baselines/dofgs_gsplat.py` (via `blur_model.py`) and `postprocess_dof.py` clamp
+  the CoC only for a truthy `coc_max_px`, so absent, `null` and 0 already mean no clamp there. The
+  DOF-GS-style baseline never applies `motion_max_px`.
+- Cost of no clamp: with moderate blur the frame time is unchanged. With a huge depth range (x16,
+  near CoC of hundreds of pixels) an interleaved R = 2 frame goes from ≈ 1.25× to 1.5–1.9× the
+  pinhole frame (daily 2026-10-27 §20, E9).
 
 ## E8: gsplat timing jobs and the timing protocol
 

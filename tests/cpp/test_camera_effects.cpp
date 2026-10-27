@@ -26,6 +26,8 @@
 //         (f) the FADD-based class test equals floor-then-class_of, and every accepted
 //             candidate lies in its class
 //         (g) the table is f * (a.x, -a.y) / t of make_samples_raw, zero / one past R*R
+//         (l) [patch 0010] coc_max_px = motion_max_px = 0 by default, and 0 means no clamp (moment
+//             footprint, interleaved g_max / union box, shutter-open state)
 //   test_camera_effects compaction    [patch 0009] host emulation of one 32-lane warp of the R >= 2
 //       splat kernel, patch 0008's per-lane accept loop vs the warp-compacted schedule (popc +
 //       shfl_up scan, rounds of 32, GpsDof::compact_source_lane / nth_set_bit / compact_pack, q0 taken
@@ -325,6 +327,36 @@ int run_selfcheck() {
 		const glm::vec2 m0 = Kern(cp).point(0, cp.p_close);
 		if (m0.x != cp.p_close.x || m0.y != cp.p_close.y) ++fail_pinhole;
 	}
+	// (l) [patch 0010] unclamped defaults: coc_max_px = motion_max_px = 0, and 0 means no clamp in the moment
+	//     path (coc_radius, blur_footprint), the interleaved classes / union box (defocus_g_max) and the
+	//     shutter-open state (open_state)
+	int fail_defaults = 0;
+	{
+		CameraEffectsSettings d;
+		if (d.coc_max_px != 0.0f || d.motion_max_px != 0.0f) ++fail_defaults;
+		d.dof_enabled = true;
+		d.aperture_radius = 0.5f;
+		d.focus_distance = 50.0f;
+		const CameraEffectsParams p = GpsDof::make_params(d, glm::vec2(3000.0f, 3000.0f), 2);
+		if (!(GpsDof::defocus_g_max(p) >= 1e38f)) ++fail_defaults;
+		const glm::vec2 c = GpsDof::coc_radius(p, 0.25f); // f A |1/z - 1/z_f| = 5970 px, far above the old 64 * 2
+		if (std::fabs(c.x - 3000.0f * 0.5f * std::fabs(1.0f / 0.25f - 1.0f / 50.0f)) > 1e-2f) ++fail_defaults;
+		glm::vec2 mean(100.0f, 100.0f);
+		glm::vec3 cov(1.0f, 0.0f, 1.0f);
+		float det = 1.0f, as, ac;
+		GpsDof::blur_footprint(p, 0.25f, glm::vec2(4000.0f, 0.0f), mean, cov, det, as, ac); // 4000 px > old 256 * 2
+		if (std::fabs(mean.x - (100.0f - 2000.0f)) > 1e-2f) ++fail_defaults;
+		glm::vec2 po;
+		float zo;
+		GpsDof::open_state(glm::vec4(-0.9f * 5.0f, 0.0f, 0.0f, 5.0f), glm::vec2(3000.0f, 500.0f), 4.0f, p.motion_max, 3200, 1000, po, zo);
+		if (std::fabs(po.x - 0.05f * 3200.0f) > 1e-2f || zo != 5.0f) ++fail_defaults;
+		const glm::vec2 pc(800.0f, 500.0f);
+		glm::vec2 lo, hi;
+		CameraEffectsParams pi = p;
+		pi.lens_absmax = glm::vec2(0.5f, 0.5f);
+		GpsDof::interleaved_union_box(pi, pc, pc, 0.25f, 0.25f, glm::vec2(3.0f), lo, hi);
+		if (!(hi.x - pc.x > 5000.0f)) ++fail_defaults; // the box covers the unclamped CoC
+	}
 	const double mean_ld = acc_sum[0] / static_cast<double>(acc_n[0]);
 	const double mean_rnd = acc_sum[1] / static_cast<double>(acc_n[1]);
 	const double mean_fix = acc_sum[2] / static_cast<double>(acc_n[2]);
@@ -338,7 +370,9 @@ int run_selfcheck() {
 	std::printf("(e) class mean vs patch 0007 definition: max deviation %.2e (relative to coordinate scale, limit 1e-6)\n", worst_mean);
 	std::printf("(f) class-test / class_of mismatches: %d\n", fail_class);
 	std::printf("(g) class-table entries differing from make_samples_raw: %d\n", fail_table);
-	const bool ok = fail_union == 0 && fail_focus == 0 && fail_pinhole == 0 && ok_acc && ok_mean && fail_class == 0 && fail_table == 0;
+	std::printf("(l) unclamped defaults / 0 = no clamp violations: %d\n", fail_defaults);
+	const bool ok = fail_union == 0 && fail_focus == 0 && fail_pinhole == 0 && ok_acc && ok_mean && fail_class == 0 && fail_table == 0
+		&& fail_defaults == 0;
 	std::printf("selfcheck %s\n", ok ? "PASS" : "FAIL");
 	return ok ? 0 : 1;
 }

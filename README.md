@@ -76,7 +76,8 @@ Tab **Camera Effects**: aperture radius, focus distance, CoC clamp, camera motio
 toggle, per-stage timings. `Esc` unlocks the mouse, **right-click** focuses on the clicked
 pixel. Extra flags: `--dof A z_f`, `--coc-max px`, `--camera-motion-blur s`,
 `--object-motion minx miny minz maxx maxy maxz ax ay az freq`, `--motion-max px`,
-`--fixed-alpha-cutoff`, `--profile-stages`.
+`--fixed-alpha-cutoff`, `--profile-stages`. `--coc-max` / `--motion-max` default to 0 = no
+clamp (since patch 0010; they were 64 / 256).
 
 ## Repository layout
 

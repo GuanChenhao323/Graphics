@@ -1,15 +1,15 @@
-From 83ad8221346728347a89befe04c805e29b6669ed Mon Sep 17 00:00:00 2001
+From 56caba18ac00d38b4d2d912425dc1e86addba14a Mon Sep 17 00:00:00 2001
 From: GuanChenhao323 <chengu323@gmail.com>
 Date: Tue, 27 Oct 2026 06:18:25 -0700
-Subject: [PATCH 10/10] gps-dof: fma determinism
+Subject: [PATCH 10/10] gps-dof: fma determinism and unclamped defaults
 
-Interleaved splat arithmetic written with explicitly rounded intrinsics
-(__fmaf_rn / __fmul_rn / __fadd_rn / __fsub_rn / __fsqrt_rn via
-GpsDof::fma_rn ... sqrt_rn), so that neither nvcc nor ptxas can contract
-it differently in the per-lane (COMPACT = false) and the warp-compacted
-(COMPACT = true) kernels. Patch 0009's compaction on / off PFMs differed in
-a few pixels (max 0.06) for exactly that reason (-fmad=false made them
-identical at ~5 % global cost).
+1. FMA determinism. Interleaved splat arithmetic written with explicitly
+rounded intrinsics (__fmaf_rn / __fmul_rn / __fadd_rn / __fsub_rn /
+__fsqrt_rn via GpsDof::fma_rn ... sqrt_rn), so that neither nvcc nor ptxas
+can contract it differently in the per-lane (COMPACT = false) and the
+warp-compacted (COMPACT = true) kernels. Patch 0009's compaction on / off
+PFMs differed in a few pixels (max 0.06) for exactly that reason
+(-fmad=false made them identical at ~5 % global cost).
 
 Pinned and shared by both schedules (one helper set in camera_effects.cuh):
 L = chol(Sigma) (sample_factor), q0 = base + L xy (sample_point), the class
@@ -25,13 +25,50 @@ Pinhole / moment code (loadAndTransformGaussian, splatGaussianPoint,
 splatGaussianPointsKernel, preprocessGaussiansKernel<false>,
 blur_footprint, coc_radius) unchanged.
 
+2. Unclamped defaults. CameraEffectsSettings::coc_max_px and motion_max_px
+default to 0 = no clamp (were 64 / 256) for every method: viewer, CLI
+(--coc-max / --motion-max keep working and set the run default) and
+headless jobs (absent field -> run default; null or <= 0 -> no clamp; the
+report echoes the effective value). GUI sliders show "no clamp" at 0.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01G9jU7Lhnd9QRtAsHemza1Q
 ---
- .../passes/gaussian_point_splatting.cu        | 219 ++++++++--------
- src/dof/camera_effects.cuh                    | 245 +++++++++++++++++-
- 2 files changed, 339 insertions(+), 125 deletions(-)
+ src/core/menu.cpp                             |  10 +-
+ .../passes/gaussian_point_splatting.cu        | 219 ++++++++-------
+ src/dof/camera_effects.cuh                    | 255 ++++++++++++++++--
+ src/dof/headless_main.cu                      |  15 +-
+ src/parse_args.cuh                            |   3 +
+ 5 files changed, 371 insertions(+), 131 deletions(-)
 
+diff --git a/src/core/menu.cpp b/src/core/menu.cpp
+index 221d2ac..d5aa53c 100644
+--- a/src/core/menu.cpp
++++ b/src/core/menu.cpp
+@@ -136,7 +136,10 @@ void Menu::render(RenderSettings& settings) {
+             if (fx.dof_enabled) {
+                 changed |= ImGui::SliderFloat("Aperture radius", &fx.aperture_radius, 1e-4f, 2.0f, "%.4f", ImGuiSliderFlags_Logarithmic);
+                 changed |= ImGui::SliderFloat("Focus distance", &fx.focus_distance, 0.05f, 2000.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+-                changed |= ImGui::SliderFloat("Max CoC radius (px)", &fx.coc_max_px, 0.0f, 256.0f, "%.1f");
++                // [gps-dof 0010] 0 = no clamp (default): the unclamped thin-lens integral of the reference
++                changed |= ImGui::SliderFloat("Max CoC radius (px)", &fx.coc_max_px, 0.0f, 256.0f,
++                    fx.coc_max_px > 0.0f ? "%.1f" : "no clamp");
++                ImGui::TextDisabled("Max CoC 0 = no clamp (default); a clamp is faster with huge blur but biased.");
+                 ImGui::TextDisabled("Esc unlocks the mouse; right-click the image to focus there.");
+             }
+ 
+@@ -158,7 +161,10 @@ void Menu::render(RenderSettings& settings) {
+                 ImGui::TextDisabled("Hierarchical culling is bypassed while objects move.");
+             }
+             if (fx.camera_motion_blur || fx.object_motion_enabled) {
+-                changed |= ImGui::SliderFloat("Max motion length (px)", &fx.motion_max_px, 0.0f, 1024.0f, "%.0f");
++                // [gps-dof 0010] 0 = no clamp (default)
++                changed |= ImGui::SliderFloat("Max motion length (px)", &fx.motion_max_px, 0.0f, 1024.0f,
++                    fx.motion_max_px > 0.0f ? "%.0f" : "no clamp");
++                ImGui::TextDisabled("0 = no clamp (default); a clamp is faster with huge blur but biased.");
+             }
+ 
+             // [gps-dof 0007] blur method: interleaved lens/shutter classes (default) or v1 moment matching
 diff --git a/src/core/rendering/passes/gaussian_point_splatting.cu b/src/core/rendering/passes/gaussian_point_splatting.cu
 index 4c15682..0e1b8e1 100644
 --- a/src/core/rendering/passes/gaussian_point_splatting.cu
@@ -388,10 +425,10 @@ index 4c15682..0e1b8e1 100644
  				depth_bits = static_cast<uint64_t>(st[ST::DEPTH_HI]) << 32;
  			const uint64_t color_s = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
 diff --git a/src/dof/camera_effects.cuh b/src/dof/camera_effects.cuh
-index 17d0faa..4641aac 100644
+index 17d0faa..2a3170e 100644
 --- a/src/dof/camera_effects.cuh
 +++ b/src/dof/camera_effects.cuh
-@@ -45,6 +45,17 @@
+@@ -45,6 +45,22 @@
  // the shared-memory staging layout (CompactStage) live here so that
  // tests/cpp/test_camera_effects.cpp (mode "compaction") runs the same index math on a
  // host-emulated warp.
@@ -406,10 +443,34 @@ index 17d0faa..4641aac 100644
 +//    loop, R = 1 and the warp-compacted consumer call the same helper sequence (class_hit,
 +//    class_splat, depth_quantize), so compaction on / off is bit-identical whatever the schedule.
 +//    The pinhole / moment code (blur_footprint, coc_radius, the v1 kernels) is not touched.
++//  * Unclamped defaults: coc_max_px = motion_max_px = 0 (no clamp) for every method (interleaved and
++//    moment; viewer, CLI and headless jobs), i.e. the thin-lens / shutter integral the reference
++//    computes. The clamps stay available as options; <= 0 (or a JSON null) means no clamp everywhere:
++//    coc_radius / blur_footprint (moment), defocus_g_max (interleaved classes and union box), open_state
++//    (interleaved shutter-open state).
  // ---------------------------------------------------------------------------
  
  #if defined(__CUDACC__)
-@@ -440,6 +451,163 @@ namespace GpsDof {
+@@ -73,7 +89,7 @@ struct CameraEffectsSettings {
+ 	bool dof_enabled = false;
+ 	float aperture_radius = 0.02f;    // thin-lens radius A (world units)
+ 	float focus_distance = 5.0f;      // z_f: view-space depth of the plane in focus (world units)
+-	float coc_max_px = 64.0f;         // CoC radius clamp in output pixels (<= 0: no clamp)
++	float coc_max_px = 0.0f;          // CoC radius clamp in output pixels (<= 0: no clamp; default 0 since 0010, was 64)
+ 
+ 	// camera motion blur (interactive: exposure covers a fraction of the last frame's camera motion)
+ 	bool camera_motion_blur = false;
+@@ -88,7 +104,8 @@ struct CameraEffectsSettings {
+ 	float object_motion_frequency = 0.5f;       // Hz
+ 	float object_shutter_time = 1.0f / 30.0f;   // seconds of exposure for the animated object
+ 
+-	float motion_max_px = 256.0f;     // clamp of the screen-space motion length in output pixels (<= 0: none)
++	float motion_max_px = 0.0f;       // clamp of the screen-space motion length in output pixels
++	                                  // (<= 0: no clamp; default 0 since 0010, was 256)
+ 	bool scale_alpha_cutoff = true;   // false = GPS's fixed 1/255 cutoff (ablation; v1 only)
+ 
+ 	// [patch 0007] interleaved lens/shutter sampling (docs/math.md Sec. 11)
+@@ -440,6 +457,163 @@ namespace GpsDof {
  		alpha_cutoff = p.scale_alpha_cutoff ? GPSDOF_ALPHA_CUTOFF * alpha_scale : GPSDOF_ALPHA_CUTOFF;
  	}
  
@@ -573,7 +634,7 @@ index 17d0faa..4641aac 100644
  	// ---------------- [patch 0007] interleaved sampling: host/device helpers ----------------
  
  	// Class of render-buffer sub-pixel (x, y); also correct for negative coordinates.
-@@ -478,14 +646,14 @@ namespace GpsDof {
+@@ -478,14 +652,14 @@ namespace GpsDof {
  #endif
  	}
  
@@ -591,7 +652,7 @@ index 17d0faa..4641aac 100644
  	}
  
  	// Point b moved by the offset of class s (lens_px = InterleaveSamples::lens_px_{x,y}[s], t = shutter[s]):
-@@ -493,17 +661,17 @@ namespace GpsDof {
+@@ -493,17 +667,17 @@ namespace GpsDof {
  	//   motion:     b + t (p_close - p_open) + lens_px * g(z_open + t dz)
  	// With b = the class's base mean (p_close, or p_open under motion) this is mu_s; with
  	// b = base + L xy it is the unrounded candidate position q_s = q0 + off_s. Every step is
@@ -614,7 +675,7 @@ index 17d0faa..4641aac 100644
  		return r;
  	}
  
-@@ -558,13 +726,64 @@ namespace GpsDof {
+@@ -558,13 +732,64 @@ namespace GpsDof {
  		const float z_open, const float z_close, const glm::vec2& ext, glm::vec2& lo, glm::vec2& hi) {
  		glm::vec2 m(1.0f); // 1 px slack: the per-class means are evaluated in a different order (rounding)
  		if (p.dof_enabled) {
@@ -684,6 +745,74 @@ index 17d0faa..4641aac 100644
  	}
  
  	// ---------------- [patch 0009] warp-cooperative compaction: index math and staging layout ----------------
+diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
+index 2818b0c..ac34ef2 100644
+--- a/src/dof/headless_main.cu
++++ b/src/dof/headless_main.cu
+@@ -30,6 +30,9 @@
+ // Patch 0009 adds "interleave_compaction": true (default; --no-interleave-compaction) | false
+ // (patch 0008's per-lane accept loop, for A/B timing; same splats). The report echoes
+ // "interleave_compaction" and "compacted_kernel" (true iff the warp-compacted R >= 2 kernel ran).
++// Patch 0010: "dof.coc_max_px" and "motion.motion_max_px" default to 0 = no clamp (were 64 / 256 via
++// the CLI defaults; --coc-max / --motion-max still set the default for all jobs); null or a value
++// <= 0 also means no clamp. The report echoes the effective values (0 = no clamp).
+ // ---------------------------------------------------------------------------
+ #include "config.h"
+ 
+@@ -165,6 +168,14 @@ namespace {
+ 		return true;
+ 	}
+ 
++	// [gps-dof 0010] a clamp length in output pixels: missing -> dflt (the CLI default, 0 = no clamp unless
++	// --coc-max / --motion-max), null or <= 0 -> 0 (no clamp)
++	float clamp_px(const json& j, const char* key, const float dflt) {
++		float v = dflt;
++		if (j.contains(key)) v = j[key].is_null() ? 0.0f : j[key].get<float>();
++		return v > 0.0f ? v : 0.0f;
++	}
++
+ 	void apply_effects(const json& job, RenderSettings& settings, const CameraEffectsSettings& base_fx) {
+ 		CameraEffectsSettings fx = base_fx;
+ 		fx.vp_open_valid = false;
+@@ -178,7 +189,7 @@ namespace {
+ 			// required, so that GPS and the reference never fall back to different defaults
+ 			fx.aperture_radius = d.at("aperture_radius").get<float>();
+ 			fx.focus_distance = d.at("focus_distance").get<float>();
+-			fx.coc_max_px = d.value("coc_max_px", fx.coc_max_px);
++			fx.coc_max_px = clamp_px(d, "coc_max_px", fx.coc_max_px);
+ 		}
+ 		else {
+ 			fx.dof_enabled = false;
+@@ -188,7 +199,7 @@ namespace {
+ 		fx.object_motion_enabled = false;
+ 		if (job.contains("motion") && !job["motion"].is_null()) {
+ 			const json& m = job["motion"];
+-			fx.motion_max_px = m.value("motion_max_px", fx.motion_max_px);
++			fx.motion_max_px = clamp_px(m, "motion_max_px", fx.motion_max_px);
+ 			if (m.contains("shutter_open_camera_index") || m.contains("shutter_open_camera")) {
+ 				Camera open_cam;
+ 				if (m.contains("shutter_open_camera_index")) {
+diff --git a/src/parse_args.cuh b/src/parse_args.cuh
+index 66b435a..b02af6a 100644
+--- a/src/parse_args.cuh
++++ b/src/parse_args.cuh
+@@ -126,6 +126,7 @@ RenderSettings parseCommandLine(int argc, char** argv) {
+             settings.camera_effects.focus_distance = std::stof(argv[++i]);
+         }
+         else if (arg == "--coc-max") {
++            // --coc-max <px>: clamp of the CoC radius in output pixels; 0 (default since 0010) or negative = no clamp
+             settings.camera_effects.coc_max_px = std::stof(argv[++i]);
+         }
+         else if (arg == "--camera-motion-blur") {
+@@ -142,6 +143,8 @@ RenderSettings parseCommandLine(int argc, char** argv) {
+             settings.camera_effects.object_motion_frequency = std::stof(argv[++i]);
+         }
+         else if (arg == "--motion-max") {
++            // --motion-max <px>: clamp of the screen motion length in output pixels; 0 (default since 0010) or
++            // negative = no clamp
+             settings.camera_effects.motion_max_px = std::stof(argv[++i]);
+         }
+         else if (arg == "--fixed-alpha-cutoff") {
 -- 
 2.43.0
 

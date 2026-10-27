@@ -400,7 +400,8 @@ first-order covariance term is expected to be negligible. E0 (interleaved R = 1 
 * Clamps carried over from v1: the CoC clamp `coc_max_px` becomes |1/z_f − 1/z| ≤
   coc_max / (max(f)·A), identical to v1's clamp of c; the motion clamp `motion_max_px`
   shortens the 3D segment towards the shutter-close end (screen motion and depth change
-  scaled together). Set both to 0 for the unclamped integral the reference computes.
+  scaled together). Set both to 0 for the unclamped integral the reference computes; since patch
+  0010 that is the default for every method (they were 64 / 256 px).
 * Classes live on (x, y) of the supersampled buffer only; the `numPasses` layers
   (`--samples-per-pixel`) of a pixel share its class. Using the pass index as an extra
   class dimension is the optional extension of plan v2 Sec. 2.5.

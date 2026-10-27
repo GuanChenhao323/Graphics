@@ -480,7 +480,7 @@ This rests on four assumptions:
    Also rebuild with `GPSDOF_COMPACT_BATCH 1` (`camera_effects.cuh`) as a second A/B point. The host
    model predicts 1.23 instead of 1.10 rounds per draw, with 2 fewer shuffles per round.
 
-## Patch 0010 (FMA determinism of the interleaved splat)
+## Patch 0010 (FMA determinism of the interleaved splat; unclamped defaults)
 
 Motivation (`results/perf0009/README.md` Sec. 2, `docs/experiments_record.md` P9): with 0009, compaction
 on vs off gave 11 of 18 E1 PFMs that differ in a handful of pixels (< 0.0001 %, max |Δ| 0.06). Both
@@ -607,6 +607,42 @@ transform (once per thread, clamped jobs only), and ptxas losing the freedom to 
 pairs. Expected frame-time change: **≤ 1 %** (criterion ≤ 2 %, daily §18), versus ≈ 5 % for
 `-fmad=false`. Registers: unchanged within ±2 (the values are the same; only their rounding is fixed).
 
+### Unclamped defaults (daily 2026-10-27 §22, item 17)
+
+`CameraEffectsSettings::coc_max_px` and `motion_max_px` now default to 0 = no clamp (were 64 / 256).
+The new default applies to:
+- the viewer, through the struct default;
+- `--coc-max` / `--motion-max`, whose default is the struct value;
+- headless jobs: an absent field takes the run default, and `null` or ≤ 0 means no clamp
+  (`clamp_px` in `headless_main.cu`).
+
+In the GUI, the sliders show "no clamp" at 0. The clamps remain options for every method.
+
+"≤ 0 = no clamp" holds on every path:
+
+| path | where | test |
+|---|---|---|
+| moment, CoC | `coc_radius` | `p.coc_max > 0` |
+| moment, motion | `blur_footprint` | `p.motion_max > 0` |
+| interleaved classes (g clamp) | `defocus_g_max` | `!(p.coc_max > 0)` → 3e38 |
+| interleaved union box | `interleaved_union_box` | via `defocus_g_max` |
+| interleaved shutter-open state | `open_state` | `motion_max > 0` |
+
+The unclamped case is finite:
+- the shutter-close near test (`-view_z > 0.2`) bounds 1/z ≤ 5 and z_open ≥ 0.2, so |g| ≤ 5 + 1/z_f;
+- candidates far off screen fail the per-class tile bounds (floor_low_bits misfires only beyond
+  2²² px, and those candidates are culled the same way);
+- tile_bounds' float → int conversion saturates on the device.
+
+Host check (l) in `test_camera_effects selfcheck` tests the defaults and the "0 = no clamp" behaviour
+of `coc_radius`, `blur_footprint`, `defocus_g_max`, `open_state` and `interleaved_union_box`.
+
+What does not change: jobs that set the fields explicitly. `eval/make_jobs.py` writes
+`coc_max_px` for every DoF job, using 64 when the effect definition omits it. `motion_max_px` is
+written only when the effect sets it, so motion jobs without it go from 256 to unclamped. The
+baselines (`dofgs_gsplat.py` through `blur_model.py`, and `postprocess_dof.py`) clamp only for a
+truthy `coc_max_px`, so absent, `null` and 0 already mean no clamp there (checked, unchanged).
+
 ### What the server agent should measure
 
 1. **Bit identity**: the 18 E1 jobs of `results/perf0009/README.md` Sec. 2 (4 frames) with
@@ -618,8 +654,13 @@ pairs. Expected frame-time change: **≤ 1 %** (criterion ≤ 2 %, daily §18), 
    - 0010 vs 0009, compaction on, for pinhole, R = 2 {dof16, mbcam48, mbobj32} and R = 4 {dof16, mbcam48};
    - criterion ≤ 2 % per job; pinhole and moment must be unchanged (same code).
 3. **Pinhole / moment unchanged**: 0010 vs 0009 PFMs of the pinhole and moment jobs should be
-   byte-identical (their device code did not change).
+   byte-identical (their device code did not change). Use jobs with explicit `coc_max_px` /
+   `motion_max_px`; a moment job that relied on the old 64 / 256 defaults is now unclamped.
 4. `cuobjdump --dump-resource-usage`: REG / SHARED / LOCAL of the eight interleaved splat instances
    and `preprocessGaussiansKernel<true>` vs 0009 (expect ±2 registers, LOCAL 0).
 5. Interleaved PFMs 0010 vs 0009 (compaction off) should differ only in isolated pixels (ulp-level
    changes of the fusion order). Report the count. Any structured difference would be a bug.
+6. **Defaults**: a job without `coc_max_px` / `motion_max_px` (hand-written, not via make_jobs) should
+   match the same job with explicit `0`, and its report `effects` should echo 0. A `dof16` job with
+   `coc_max_px: 0` should match `dof16nc` (100000) up to the g clamp: 100000 px is never reached, so
+   expect byte-identical output.
