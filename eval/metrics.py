@@ -9,6 +9,12 @@ EOTF first (only meaningful if the reference was rendered with
 
     python eval/metrics.py --ref out/ref/x.pfm --test out/gps/x.pfm
     python eval/metrics.py --manifest runs/dof_bicycle/manifest.json --out runs/dof_bicycle/metrics.csv
+    python eval/metrics.py --ref r.pfm --test t.pfm --crop 390,900,1620,1260
+
+Manifest pairs with ``crops`` (config ``crops:``, see eval/configs/README.md) additionally
+get signed bias, RMSE, PSNR and the luminance (opacity-mass proxy) bias inside each crop:
+as columns ``crop_<name>_<metric>`` of metrics.csv and as one row per crop in
+metrics_crops.csv. Full-frame metrics are unchanged.
 """
 from __future__ import annotations
 
@@ -82,6 +88,39 @@ def compare(test, ref, space="display", use_lpips=True, use_flip=True):
     return out
 
 
+LUMA = np.array([0.2126, 0.7152, 0.0722])  # Rec.709
+
+
+def crop_metrics(test, ref, rect, space="display"):
+    """Error statistics inside rect = [x0, y0, x1, y1) (output pixels, top-down rows).
+
+    bias      mean signed error mean(test - ref) over pixels and channels (> 0: too bright)
+    rmse, psnr  as for the full frame, restricted to the crop
+    lum_bias  opacity-mass proxy: mean Rec.709 luminance of test minus that of ref. In the
+              E3 crops a defocused foreground lies over a brighter / darker background, so a
+              renderer that keeps the foreground too opaque shifts the crop's mean luminance
+              towards the foreground's; the sign depends on the scene, the magnitude is the
+              point (plan v2 Sec. 1 / 5 E3)
+    The rect is clipped to the image; an empty intersection raises ValueError."""
+    if test.shape != ref.shape:
+        raise ValueError(f"shape mismatch {test.shape} vs {ref.shape}")
+    h, w = ref.shape[:2]
+    x0, y0, x1, y1 = [int(v) for v in rect]
+    x0, x1 = max(0, x0), min(w, x1)
+    y0, y1 = max(0, y0), min(h, y1)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"crop {rect} outside the {w}x{h} image")
+    if space == "linear":
+        test, ref = srgb_to_linear(test), srgb_to_linear(ref)
+    t = np.clip(np.asarray(test[y0:y1, x0:x1, :3], np.float64), 0, 1)
+    r = np.clip(np.asarray(ref[y0:y1, x0:x1, :3], np.float64), 0, 1)
+    d = t - r
+    return {"bias": float(d.mean()), "rmse": float(np.sqrt(np.mean(d ** 2))), "psnr": float(psnr(t, r)),
+            "lum_bias": float((d @ LUMA).mean()), "lum_test": float((t @ LUMA).mean()),
+            "lum_ref": float((r @ LUMA).mean()), "n_px": int((x1 - x0) * (y1 - y0)),
+            "rect": f"{x0},{y0},{x1},{y1}"}
+
+
 def _echo(g, key):
     """A job field echoed by gps_headless into its per-job JSON (top level or under 'settings')."""
     if key in g:
@@ -105,11 +144,23 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
         tp, rp = e["test"], e["ref"]
         if not (os.path.exists(tp) and os.path.exists(rp)):
             continue
-        m = compare(read_image(tp), read_image(rp), space, use_lpips, use_flip)
+        timg, rimg = read_image(tp), read_image(rp)
+        m = compare(timg, rimg, space, use_lpips, use_flip)
         row = dict(e.get("meta", {}))
         row.setdefault("method", DEFAULT_METHOD)
         row.update({"test": os.path.basename(tp), "ref": os.path.basename(rp)})
         row.update(m)
+        # crop regions (E3): wide columns crop_<name>_<metric> here, long rows in crop_rows
+        for c in e.get("crops") or []:
+            cm = crop_metrics(timg, rimg, c["rect"], space)
+            for k in ("bias", "rmse", "psnr", "lum_bias"):
+                row[f"crop_{c['name']}_{k}"] = cm[k]
+            if crop_rows is not None:
+                crow = dict(e.get("meta", {}))
+                crow.setdefault("method", DEFAULT_METHOD)
+                crow.update({"crop": c["name"], "test": os.path.basename(tp)})
+                crow.update(cm)
+                crop_rows.append(crow)
         gps_json = os.path.splitext(tp)[0] + ".json"
         if os.path.exists(gps_json):
             with open(gps_json) as f:
@@ -160,12 +211,21 @@ def main():
     ap.add_argument("--space", default="display", choices=["display", "linear"])
     ap.add_argument("--no-lpips", action="store_true")
     ap.add_argument("--no-flip", action="store_true")
+    ap.add_argument("--crop", default=None, help="x0,y0,x1,y1: with --ref/--test, crop statistics only")
     a = ap.parse_args()
     if a.manifest:
-        rows = evaluate_manifest(a.manifest, a.space, not a.no_lpips, not a.no_flip)
+        crop_rows = []
+        rows = evaluate_manifest(a.manifest, a.space, not a.no_lpips, not a.no_flip, crop_rows=crop_rows)
         out = a.out or os.path.join(os.path.dirname(a.manifest), "metrics.csv")
         write_csv(rows, out)
         print(f"{len(rows)} rows -> {out}")
+        if crop_rows:
+            cout = os.path.splitext(out)[0] + "_crops.csv"
+            write_csv(crop_rows, cout)
+            print(f"{len(crop_rows)} crop rows -> {cout}")
+    elif a.ref and a.test and a.crop:
+        print(json.dumps(crop_metrics(read_image(a.test), read_image(a.ref), [int(v) for v in a.crop.split(",")],
+                                      a.space), indent=2))
     elif a.ref and a.test:
         print(json.dumps(compare(read_image(a.test), read_image(a.ref), a.space, not a.no_lpips, not a.no_flip), indent=2))
     else:
