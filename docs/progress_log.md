@@ -4,6 +4,14 @@
 
 ---
 
+## 2026-10-27 — 论文初稿 `paper/draft.md`（v0.1）
+
+- 按范文（ArtGS / FreeArt3D / DS4D）和 GPS、3DGS 的写法组织：Abstract、Introduction（含 Contributions）、Related Work（三段，每段结尾与本文区分）、Preliminaries（3DGS、GPS 公式）、Method（问题定义、blur-then-composite 偏差分析、交错采样与无偏性论证、近似、采样、GPU 实现）、Experiments（设置、主表、偏差/方差、多层偏差、规模、消融）、Limitations、Conclusion、References、补充材料清单。
+- 所有数字取自 `docs/experiments_record.md` 与 `results/`；图直接引用 `results/` 下的文件。
+- 待服务器补的位置用 **[PENDING]** 标出（E9 时间对画质、FMA 修复后逐字节一致、Fig.2 红斑的针孔误差图、自拍场景、demo、消费级显卡计时）；需要人工核对的参考文献用 **[VERIFY]** 标出。文末有 open items 表。
+
+---
+
 ## 2026-10-27（方案侧）— 实验收尾决定（daily §18）
 
 - E8 速度部分与 E4 完成：R=2 为 GPS 针孔的 1.19–1.34×、与规模无关；DOF-GS 式基线在 98M 高斯上 21–24×（266–300 ms/帧，28.5 GB）。**接受 1.32×**，不再优化。
