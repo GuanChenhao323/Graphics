@@ -1,0 +1,35 @@
+[
+ {
+  "name": "e3_multilayer_bias_c000_dof16",
+  "ms_median": 9.643984958529472,
+  "n_gaussians": 6131954,
+  "dof": {
+   "aperture_radius": 0.06963433870422134,
+   "focus_distance": 5.213423689163706,
+   "coc_max_px": 64.0
+  },
+  "peak_mem_mb": 3629.8125
+ },
+ {
+  "name": "e3_multilayer_bias_c050_dof16",
+  "ms_median": 6.667464040219784,
+  "n_gaussians": 6131954,
+  "dof": {
+   "aperture_radius": 0.1765522867963429,
+   "focus_distance": 13.218218072978988,
+   "coc_max_px": 64.0
+  },
+  "peak_mem_mb": 3629.8125
+ },
+ {
+  "name": "e3_multilayer_bias_c100_dof16",
+  "ms_median": 6.393709219992161,
+  "n_gaussians": 6131954,
+  "dof": {
+   "aperture_radius": 0.06038771989279232,
+   "focus_distance": 4.521142517931036,
+   "coc_max_px": 64.0
+  },
+  "peak_mem_mb": 3629.8125
+ }
+]

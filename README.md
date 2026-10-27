@@ -12,7 +12,7 @@ which GPS's unchanged Poisson opacity correction then renders without bias in op
 > Method and findings: [`docs/math.md`](docs/math.md) · progress and corrections to the plan:
 > [`docs/progress_log.md`](docs/progress_log.md) · GPS code notes: [`docs/gps_notes.md`](docs/gps_notes.md)
 
-## Status (2026-10-26, A100 server — details in [`docs/daily/2026-10-26.md`](docs/daily/2026-10-26.md))
+## Status (2026-10-27, A100 server — details in [`docs/daily/2026-10-26.md`](docs/daily/2026-10-26.md), [`docs/daily/2026-10-27.md`](docs/daily/2026-10-27.md))
 
 | | | |
 |---|---|---|
@@ -25,9 +25,9 @@ which GPS's unchanged Poisson opacity correction then renders without bias in op
 | Ablations (no DoF) | scaled cutoff keeps brightness (fixed 1/255: 8× darker bias); K=1 2× slower; occlusion culling slower on A100 | `results/mb_ablation/summary.md` |
 | Scaling (pinhole vs motion blur) | 2.5 M – 98 M Gaussians: 5.3 → 13.6 ms (A100, 1080p, 2×2 SS), motion blur ≤ +7 % | `results/scaling_mb/` |
 | Shared-sample estimator (one lens/shutter sample per frame, plain GPS + patch 0006) | 64 frames: 36.0–36.5 dB for every DoF / camera-MB setting (current scheme 22.8–31.6 dB); strong ghosting at 4 frames — motivates a stratified hybrid, see daily notes Sec. 17 | `results/shared_sample/`, `eval/tools/shared_sample.py` |
-| **Plan v2: interleaved lens/shutter sampling** (patches 0007+0008) | E0 parity PASS (−0.07/−0.01 dB); E1 quality PASS (R=2: 35.7–36.3 dB at 64 frames, independent of blur); 0007 had a 65–70 % frame-time regression (register pressure) → **0008 splits kernels per mode, class-test-first loop, `__constant__` sample table, default R=2, frame-indexed LD sampling — awaiting GPU timing** | `patches/0008-*`, `docs/math.md` §11, `results/e0`, `results/e1`, `results/e2` |
+| **Plan v2: interleaved lens/shutter sampling** (patches 0007+0008) | E0 parity PASS (−0.07/−0.01 dB); E1 quality PASS (R=2: 35.7–36.3 dB at 64 frames, independent of blur); 0007 had a 65–70 % frame-time regression (register pressure) → 0008 splits kernels per mode (pinhole back to 51 registers, 1.000× patch 0006 ✅); **R=2 still 1.5–2.0× pinhole (criterion 1.3) — warp divergence in the accept loop**, see `results/perf0008/`; frame-indexed LD sampling +0.1–0.4 dB at 64 frames; **E3: foreground crops R=2 35–37 dB vs moment 10–19 dB and DOF-GS 13–20 dB** | `patches/0008-*`, `docs/math.md` §11, `results/e0`–`e3`, `results/perf0008` |
 | T3b stacked-Gaussian prototype (CPU, 72 configs) | interleaved R=1/2/4: mass ratio 0.99–1.01, RMSE at noise floor (unbiased); v1 moment matching 1.05–2.65× too opaque; per-point offset 1.2–4.5× | `results/multilayer/` |
-| E0–E4 experiment pipeline | `methods:` fan-out, crop metrics, per-method plots, `scripts/run_e0_e1.sh` / `run_e3_e4.sh` — **next: SSH agent runs E0 first** (plan v2 §5) | `eval/configs/e*_*.yaml` |
+| E0–E4 experiment pipeline | `methods:` fan-out, crop metrics, per-method plots, `scripts/run_e0_e1.sh` / `run_e3_e4.sh` — E0–E3 done; E4 waits for the R=2 speed fix | `eval/configs/e*_*.yaml` |
 
 T3 in one paragraph: our method conserves opacity mass (0.980–0.997 of the analytic
 value in 21 configurations); per-point lens offsets (classic stochastic rasterisation)

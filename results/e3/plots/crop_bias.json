@@ -1,0 +1,191 @@
+[
+ {
+  "effect": "dof16",
+  "crop": "backrest",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.005946693805489326,
+  "rmse": 0.016940465135968252,
+  "lum_bias": -0.006086211647461079
+ },
+ {
+  "effect": "dof16",
+  "crop": "backrest",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.0058613359396616814,
+  "rmse": 0.017497951818037708,
+  "lum_bias": -0.005956372877701867
+ },
+ {
+  "effect": "dof16",
+  "crop": "backrest",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.00823373669114141,
+  "rmse": 0.12113040730258802,
+  "lum_bias": 0.003602149818367964
+ },
+ {
+  "effect": "dof16",
+  "crop": "backrest",
+  "method": "dofgs",
+  "frames": 1,
+  "bias": -0.001037646114012382,
+  "rmse": 0.10759854492981602,
+  "lum_bias": -0.004612433321800038
+ },
+ {
+  "effect": "dof16",
+  "crop": "bike_frame",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.002585411682264971,
+  "rmse": 0.015054553764504245,
+  "lum_bias": -0.0027428208844023708
+ },
+ {
+  "effect": "dof16",
+  "crop": "bike_frame",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.002586055856966813,
+  "rmse": 0.015237727543290511,
+  "lum_bias": -0.0027422126131006826
+ },
+ {
+  "effect": "dof16",
+  "crop": "bike_frame",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.04510534249644412,
+  "rmse": 0.11323996904003966,
+  "lum_bias": 0.044275946451087296
+ },
+ {
+  "effect": "dof16",
+  "crop": "bike_frame",
+  "method": "dofgs",
+  "frames": 1,
+  "bias": 0.026172113515195893,
+  "rmse": 0.10547966567943341,
+  "lum_bias": 0.0253885724912302
+ },
+ {
+  "effect": "dof16",
+  "crop": "white_object",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.0072983342376064025,
+  "rmse": 0.017391117216385484,
+  "lum_bias": -0.0076483806078866175
+ },
+ {
+  "effect": "dof16",
+  "crop": "white_object",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.008004148182738955,
+  "rmse": 0.01795239372574419,
+  "lum_bias": -0.008322716491101148
+ },
+ {
+  "effect": "dof16",
+  "crop": "white_object",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.2528144674807752,
+  "rmse": 0.3141702922478728,
+  "lum_bias": 0.24379439250305188
+ },
+ {
+  "effect": "dof16",
+  "crop": "white_object",
+  "method": "dofgs",
+  "frames": 1,
+  "bias": 0.1178213565141786,
+  "rmse": 0.23249227214376714,
+  "lum_bias": 0.11422580221028339
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "backrest",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.005261574933494045,
+  "rmse": 0.01465339629135818,
+  "lum_bias": -0.005316294315814544
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "backrest",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.005227269424791654,
+  "rmse": 0.01569317333428971,
+  "lum_bias": -0.005284777923143068
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "backrest",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.02017412326319091,
+  "rmse": 0.13098918933443787,
+  "lum_bias": 0.018251357602998793
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "bike_frame",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.002596401620587627,
+  "rmse": 0.015347046913548795,
+  "lum_bias": -0.00281682077007323
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "bike_frame",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.002615523452901263,
+  "rmse": 0.018009330937049903,
+  "lum_bias": -0.0028357978513757613
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "bike_frame",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.1290734135577903,
+  "rmse": 0.2438390812933541,
+  "lum_bias": 0.12814413170836841
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "white_object",
+  "method": "r2",
+  "frames": 64,
+  "bias": -0.007553710555553717,
+  "rmse": 0.015861156170224516,
+  "lum_bias": -0.008201148903116216
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "white_object",
+  "method": "r4",
+  "frames": 64,
+  "bias": -0.007519549878247341,
+  "rmse": 0.017290498503448166,
+  "lum_bias": -0.008164728164606345
+ },
+ {
+  "effect": "mbcam48",
+  "crop": "white_object",
+  "method": "moment",
+  "frames": 64,
+  "bias": 0.07268803831824988,
+  "rmse": 0.13608293632724952,
+  "lum_bias": 0.06926800371046929
+ }
+]
