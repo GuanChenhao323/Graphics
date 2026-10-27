@@ -1,0 +1,51 @@
+# E1 (docs/plan_v2_interleaved.md Sec. 5): interleaved R=1/2/4 vs the v1 moment-matching
+# baseline vs the reference, 1/4/16/64 frames, on the T4 DoF and mb_ablation motion settings.
+# Pass: 64 frames R=2/4 >= 35 dB independent of blur size; 4 frames R=4 clearly better than
+# R=1; frame time vs pinhole <= 1.15.
+# Effect definitions are copied verbatim from t4_dof_bicycle.yaml (dof*, pinhole, 256 samples)
+# and mb_ablation_bicycle.yaml (mb*, 128 samples), so every reference job is identical to one
+# of those runs and is reused (reference_from; the ref step renders nothing if all are there).
+#   python eval/run_eval.py eval/configs/e1_interleave_bicycle.yaml \
+#       --reference-from <t4 run>,<mb_ablation run>
+# E2 (low-frame look) uses this run: eval/tools/ghosting_grid.py.
+name: e1_interleave_bicycle
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: [0, 50, 100]
+resources: {gps_gb: 10, ref_gb: 8}
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [1, 4, 16, 64]
+  warmup_frames: 4
+  occlusion_culling: false
+  hierarchical_culling: true
+reference: {samples: 256, checkpoints: [32, 64, 128, 256]}
+reference_from: [runs/t4_dof_bicycle, runs/mb_ablation_bicycle]
+effects:
+  - {name: pinhole}                                  # one job per camera/frames (method "default")
+  - name: dof4
+    dof: {focus: auto, coc_px: 4, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: dof8
+    dof: {focus: auto, coc_px: 8, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: dof16
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: mbcam16
+    motion: {camera_shift_px: 16}
+    reference_samples: 128
+  - name: mbcam48
+    motion: {camera_shift_px: 48}
+    reference_samples: 128
+  - name: mbobj32
+    motion: {object: {auto_center: true, half_size_frac: 0.15, shift_px: 32}}
+    reference_samples: 128
+crops:                                               # = e3_multilayer_bias.yaml (derivation there);
+  - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}       # crop metrics + E2 grids
+  - {name: white_object, camera: 50, rect: [870, 795, 1440, 1005]}
+  - {name: bike_frame, camera: 0, rect: [600, 240, 1260, 735]}
+methods:
+  - {name: r1, method: interleaved, interleave: 1}
+  - {name: r2, method: interleaved, interleave: 2}
+  - {name: r4, method: interleaved, interleave: 4}
+  - {name: moment, method: moment}
+variants:
+  - {name: ours}
