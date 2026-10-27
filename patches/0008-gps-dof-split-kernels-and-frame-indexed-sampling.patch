@@ -1,4 +1,4 @@
-From 7bb2fae375b6ea16514d61758cffdaa9b28f55ea Mon Sep 17 00:00:00 2001
+From 4636e99e96db31c54f497bb5cf17f0ee43fc49e8 Mon Sep 17 00:00:00 2001
 From: GuanChenhao323 <chengu323@gmail.com>
 Date: Mon, 26 Oct 2026 21:40:04 -0700
 Subject: [PATCH 8/8] gps-dof: split kernels and frame-indexed sampling
@@ -25,17 +25,19 @@ class's mean and tile bounds out of the sample loop (not measured here).
   the class test rolled.
 * Per-frame samples in __constant__ memory (InterleaveSamples: f * (a.x, -a.y)
   and t_s, one cudaMemcpyToSymbolAsync per frame), out of CameraEffectsParams.
-* Frame-indexed low-discrepancy sampling (frame_sampler "ld", default): CP
-  shift = frac(f * (0.7548776662466927, 0.5698402909980532) + (ox, oy)),
-  shutter tt[k] = (k + frac(f * 0.6180339887498949 + u_run)) / n; jitter and
-  permutation from splitmix64(frame_seed) as in 0007. "random" = 0007 bit for
-  bit. Experimental "ld_fixed_jitter" also fixes the lens jitter per run
-  (plain "ld" cannot improve the lens dimension, see docs/math.md 11.7).
+* Frame-indexed low-discrepancy sampling across frames. CP shift =
+  frac(f * (0.7548776662466927, 0.5698402909980532) + (ox, oy)), shutter
+  tt[k] = (k + frac(f * 0.6180339887498949 + u_run)) / n, permutation from
+  splitmix64(frame_seed) as in 0007. frame_sampler "ld_fixed_jitter"
+  (default) fixes the within-cell lens jitter per run (second splitmix64,
+  state uint64(ox * 2^53)) so the R2 shift stratifies the lens across
+  frames; "ld" redraws the jitter per frame (shutter gain only, lens samples
+  stay i.i.d. across frames); "random" = 0007 bit for bit.
   Headless: f = averaged-frame index, (ox, oy, u_run) = run_offsets(job
   seed); report frame_sampler, frame_index, run_seed, run_offsets. Viewer:
   f = settings.frame, run seed drawn at start-up (--sampler-seed).
 * Default R = 2 (settings, headless, GUI combo, CLI help); CLI
-  --frame-sampler ld|random|ld_fixed_jitter; GUI sampler combo.
+  --frame-sampler ld_fixed_jitter|ld|random; GUI sampler combo.
 
 Verified: tests/cuda_syntax/check.sh (clang 18, host + sm_86 device passes,
 29 ok), also with -DENABLE_IMMEDIATE_SPLATTING -DENABLE_FREEZING_CULLING and
@@ -53,14 +55,14 @@ Claude-Session: https://claude.ai/code/session_01G9jU7Lhnd9QRtAsHemza1Q
 ---
  src/core/menu.cpp                             |  11 +-
  .../passes/gaussian_point_splatting.cu        | 603 +++++++++++-------
- src/dof/camera_effects.cuh                    | 225 ++++++-
+ src/dof/camera_effects.cuh                    | 227 ++++++-
  src/dof/headless_main.cu                      |  42 +-
  src/main.cu                                   |   8 +
  src/parse_args.cuh                            |  16 +
- 6 files changed, 653 insertions(+), 252 deletions(-)
+ 6 files changed, 655 insertions(+), 252 deletions(-)
 
 diff --git a/src/core/menu.cpp b/src/core/menu.cpp
-index 16ff28d..2ec1a2d 100644
+index 16ff28d..d649a48 100644
 --- a/src/core/menu.cpp
 +++ b/src/core/menu.cpp
 @@ -171,7 +171,8 @@ void Menu::render(RenderSettings& settings) {
@@ -78,8 +80,8 @@ index 16ff28d..2ec1a2d 100644
                  }
                  ImGui::TextDisabled("Sub-pixel (x, y) uses lens/shutter sample (x mod R) + R (y mod R).");
 +                // [gps-dof 0008] frame-to-frame sampling of the R^2 samples
-+                static const char* kSamplerItems[] = { "Low-discrepancy over frames (default)", "Independent per frame (0007)",
-+                    "Low-discrepancy, fixed lens jitter (experimental)" };
++                static const char* kSamplerItems[] = { "Low-discrepancy, per-frame lens jitter", "Independent per frame (0007)",
++                    "Low-discrepancy, fixed lens jitter (default)" };
 +                int sampler_idx = fx.frame_sampler; // GPSDOF_SAMPLER_LD = 0, _RANDOM = 1, _LD_FIXED_JITTER = 2
 +                if (ImGui::Combo("Frame sampler", &sampler_idx, kSamplerItems, 3)) {
 +                    fx.frame_sampler = sampler_idx;
@@ -850,10 +852,10 @@ index 713c701..ef87eb7 100644
  		if (profile) ERRCHECK(cudaEventRecord(stageEvents[ev + 3]));
  	};
 diff --git a/src/dof/camera_effects.cuh b/src/dof/camera_effects.cuh
-index 97b9d3c..3e90a70 100644
+index 97b9d3c..e08175c 100644
 --- a/src/dof/camera_effects.cuh
 +++ b/src/dof/camera_effects.cuh
-@@ -24,6 +24,18 @@
+@@ -24,6 +24,19 @@
  //     mu_s = p_open + t_s (p_close - p_open) + f_px * a_s * (1/z_f - 1/z_s).
  // Sigma, alpha, the point count and the 1/255 cutoff stay pinhole values.
  // Python twin of the interleaved part: prototype/interleave.py.
@@ -865,24 +867,25 @@ index 97b9d3c..3e90a70 100644
 +//    not in CameraEffectsParams; the pinhole / moment kernels are the v1 code and
 +//    never see it, the interleaved ones are separate kernels <R, MOTION> picked on
 +//    the host;
-+//  * frame-indexed low-discrepancy sampling across frames (frame_sampler = "ld",
-+//    default): the Cranley-Patterson shift is the R2 point of the frame index f and
-+//    the shutter strata share a golden-ratio phase in f (see make_samples_raw);
-+//    frame_sampler = "random" reproduces patch 0007 bit for bit.
++//  * frame-indexed low-discrepancy sampling across frames (frame_sampler =
++//    "ld_fixed_jitter", default): the Cranley-Patterson shift is the R2 point of the
++//    frame index f, the within-cell lens jitter is fixed per run, and the shutter
++//    strata share a golden-ratio phase in f (see make_samples_raw); "ld" redraws the
++//    jitter per frame (shutter gain only), "random" reproduces patch 0007 bit for bit.
  // ---------------------------------------------------------------------------
  
  #if defined(__CUDACC__)
-@@ -38,6 +50,9 @@
+@@ -38,6 +51,9 @@
  
  #define GPSDOF_ALPHA_CUTOFF (1.0f / 255.0f)
  #define GPSDOF_MAX_CLASSES 16   // R^2 for the largest supported R = 4
-+#define GPSDOF_SAMPLER_LD 0      // [0008] frame-indexed low-discrepancy CP shift / shutter phase (default)
++#define GPSDOF_SAMPLER_LD 0      // [0008] frame-indexed low-discrepancy CP shift / shutter phase, per-frame jitter
 +#define GPSDOF_SAMPLER_RANDOM 1  // [0008] independent per-frame CP shift / shutter jitter (= patch 0007)
-+#define GPSDOF_SAMPLER_LD_FIXED_JITTER 2  // [0008, experimental] "ld" with the within-cell lens jitter fixed per run
++#define GPSDOF_SAMPLER_LD_FIXED_JITTER 2  // [0008] "ld" with the within-cell lens jitter fixed per run (default)
  
  // User-facing settings (stored in RenderSettings, edited by the GUI / CLI /
  // headless job files). Lengths in world units, pixel sizes in *output* pixels.
-@@ -66,7 +81,15 @@ struct CameraEffectsSettings {
+@@ -66,7 +82,15 @@ struct CameraEffectsSettings {
  
  	// [patch 0007] interleaved lens/shutter sampling (docs/math.md Sec. 11)
  	bool interleaved = true;          // false = v1 per-Gaussian moment matching (baseline)
@@ -890,8 +893,8 @@ index 97b9d3c..3e90a70 100644
 +	int interleave_R = 2;             // R in {1, 2, 4}: R^2 lens/shutter samples per frame (0008: default 2)
 +
 +	// [patch 0008] frame-to-frame sampling of the R^2 samples (docs/math.md Sec. 11.7)
-+	int frame_sampler = GPSDOF_SAMPLER_LD;  // GPSDOF_SAMPLER_LD ("ld") | GPSDOF_SAMPLER_RANDOM ("random" = patch 0007)
-+	                                        // | GPSDOF_SAMPLER_LD_FIXED_JITTER ("ld_fixed_jitter", experimental)
++	int frame_sampler = GPSDOF_SAMPLER_LD_FIXED_JITTER; // "ld_fixed_jitter" (default) | GPSDOF_SAMPLER_LD ("ld")
++	                                        // | GPSDOF_SAMPLER_RANDOM ("random" = patch 0007)
 +	uint32_t run_seed = 0;            // per-run offsets (ox, oy, u_run) = run_offsets(run_seed);
 +	                                  // viewer: set once at startup (main.cu), headless: the job "seed"
 +	bool run_seed_fixed = false;      // viewer: true if --sampler-seed was given (else main.cu draws run_seed)
@@ -899,7 +902,7 @@ index 97b9d3c..3e90a70 100644
  
  	// ---- resolved every frame by the viewer / headless runner ----
  	bool vp_open_valid = false;
-@@ -97,13 +120,21 @@ struct CameraEffectsParams {
+@@ -97,13 +121,21 @@ struct CameraEffectsParams {
  	glm::vec2 focal;                  // render-buffer focal lengths in pixels
  
  	// [patch 0007] interleaved sampling; filled by make_samples() every frame
@@ -923,7 +926,7 @@ index 97b9d3c..3e90a70 100644
  namespace GpsDof {
  
  	inline CameraEffectsParams make_params(const CameraEffectsSettings& s, const glm::vec2& focal_up, const int supersampling_factor) {
-@@ -125,7 +156,6 @@ namespace GpsDof {
+@@ -125,7 +157,6 @@ namespace GpsDof {
  		// interleaved sampling stays off until make_samples() fills this frame's samples
  		p.interleaved = 0;
  		p.R = 1;
@@ -931,15 +934,15 @@ index 97b9d3c..3e90a70 100644
  		p.lens_absmax = glm::vec2(0.0f);
  		return p;
  	}
-@@ -147,17 +177,33 @@ namespace GpsDof {
+@@ -147,17 +178,33 @@ namespace GpsDof {
  	//                      z = (z ^ (z >> 27)) * 0x94D049BB133111EB       (mod 2^64)
  	//                      return z ^ (z >> 31)
  	//             uniform(): double((next() >> 11)) * 2^-53                (in [0, 1))
 -	//   Draw order (always the full sequence, even with DoF or motion off):
 -	//     1. Cranley-Patterson shift (one per frame):  sx = uniform(); sy = uniform()
 +	//   Inputs (patch 0008): frame_seed, frame index f (uint32), run offsets (ox, oy, u) in [0, 1)
-+	//   (doubles, see run_offsets()), sampler = "ld" (default), "random" (= patch 0007) or
-+	//   "ld_fixed_jitter" (experimental, see below).
++	//   (doubles, see run_offsets()), sampler = "ld_fixed_jitter" (default), "ld" or
++	//   "random" (= patch 0007).
 +	//   Draw order (always the full sequence, even with DoF or motion off, and for both
 +	//   samplers, so that the jitter and the permutation are the same stream in both):
 +	//     1. Cranley-Patterson shift (one per frame):  rx = uniform(); ry = uniform()
@@ -968,7 +971,7 @@ index 97b9d3c..3e90a70 100644
  	//   concentric(ux, uy) (Shirley-Chiu):  ox = 2 ux - 1;  oy = 2 uy - 1
  	//          if ox == 0 and oy == 0: return (0, 0)
  	//          if |ox| > |oy|:  r = ox;  phi = (pi / 4) * (oy / ox)
-@@ -166,12 +212,19 @@ namespace GpsDof {
+@@ -166,12 +213,20 @@ namespace GpsDof {
  	//
  	// Axes: lens offsets are in the reference's camera axes (OpenCV: x right, y down;
  	// reference/cameras.py::lens_camera moves the camera centre by +a). GPS's render
@@ -982,14 +985,15 @@ index 97b9d3c..3e90a70 100644
 +	// "ld" keeps all of this per frame (the random run offset makes the shift of every
 +	// frame uniform on [0,1)^2, and o_f uniform on [0,1)), and in addition makes the shifts
 +	// and phases of consecutive frames a low-discrepancy sequence (docs/math.md Sec. 11.7).
-+	// Note (docs/math.md Sec. 11.7): with a fresh within-cell jitter per frame the lens
-+	// samples of consecutive frames stay independent whatever the shift, so "ld" improves
-+	// the shutter dimension only; "ld_fixed_jitter" also makes the lens samples of a class a
-+	// shifted R2 sequence over frames (per-frame uniformity: the run offset is uniform).
++	// Note (docs/math.md Sec. 11.7): a fresh within-cell jitter per frame keeps the lens
++	// samples i.i.d. across frames whatever the shift, so "ld" improves the shutter only;
++	// stratification across frames needs the jitter fixed per run while the R2 shift moves
++	// it ("ld_fixed_jitter", the default). The per-run random jitter and offsets keep every
++	// frame unbiased over runs, and the frame average converges within a run.
  	struct SplitMix64 {
  		uint64_t state;
  		explicit SplitMix64(const uint64_t seed) : state(seed) {}
-@@ -198,26 +251,68 @@ namespace GpsDof {
+@@ -198,26 +253,68 @@ namespace GpsDof {
  
  	inline int clamp_interleave_R(const int R) { return R >= 4 ? 4 : (R >= 2 ? 2 : 1); }
  
@@ -1064,7 +1068,7 @@ index 97b9d3c..3e90a70 100644
  		for (int k = n - 1; k >= 1; --k) {
  			const int j = static_cast<int>(rng.next() % static_cast<uint64_t>(k + 1));
  			const double tmp = tt[k]; tt[k] = tt[j]; tt[j] = tmp;
-@@ -225,19 +320,46 @@ namespace GpsDof {
+@@ -225,19 +322,46 @@ namespace GpsDof {
  		for (int k = 0; k < n; ++k) shutter[k] = static_cast<float>(tt[k]);
  	}
  
@@ -1118,7 +1122,7 @@ index 97b9d3c..3e90a70 100644
  	}
  
  	GPSDOF_HD bool any_enabled(const CameraEffectsParams& p) {
-@@ -325,9 +447,64 @@ namespace GpsDof {
+@@ -325,9 +449,64 @@ namespace GpsDof {
  		return p.coc_max / (fm * p.aperture_radius);
  	}
  
@@ -1187,7 +1191,7 @@ index 97b9d3c..3e90a70 100644
  
  	// Tile-aligned bounds of the box [lo, hi] (render-buffer pixels): rounded out to 16-px
 diff --git a/src/dof/headless_main.cu b/src/dof/headless_main.cu
-index 449629c..0b66340 100644
+index 449629c..1bbe52c 100644
 --- a/src/dof/headless_main.cu
 +++ b/src/dof/headless_main.cu
 @@ -17,9 +17,16 @@
@@ -1201,9 +1205,9 @@ index 449629c..0b66340 100644
 +// now defaults to false when the job has DoF or motion blur. The report gains "method",
 +// "interleave", "frame_method", "frame_interleave" and "frame_seeds" (seed of make_samples
 +// per frame).
-+// Patch 0008 adds "frame_sampler": "ld" (default, or --frame-sampler) | "random" (= patch 0007)
-+// | "ld_fixed_jitter" (experimental: "ld" with the within-cell lens jitter fixed per run).
-+// "ld" indexes the low-discrepancy sequence by the averaged frame, f = 0, 1, ..., frames-1
++// Patch 0008 adds "frame_sampler": "ld_fixed_jitter" (default, or --frame-sampler) | "ld"
++// (per-frame lens jitter) | "random" (= patch 0007).
++// "ld*" index the low-discrepancy sequence by the averaged frame, f = 0, 1, ..., frames-1
 +// (warm-up frames use f = 0), with the per-run offsets (ox, oy, u_run) = the first three
 +// uniform() of splitmix64(uint32(job "seed")). The report echoes "frame_sampler",
 +// "frame_index" (per averaged frame, next to "frame_seeds"), "run_seed" and "run_offsets".
@@ -1215,7 +1219,7 @@ index 449629c..0b66340 100644
  		if (fx.interleave_R != 1 && fx.interleave_R != 2 && fx.interleave_R != 4)
  			throw std::runtime_error("interleave must be 1, 2 or 4");
 +
-+		// [gps-dof 0008] "frame_sampler": "ld" (default) | "random" (patch 0007's per-frame draws) | "ld_fixed_jitter"
++		// [gps-dof 0008] "frame_sampler": "ld_fixed_jitter" (default) | "ld" | "random" (patch 0007's per-frame draws)
 +		const std::string sampler = job.value("frame_sampler", std::string(GpsDof::frame_sampler_name(base_fx.frame_sampler)));
 +		fx.frame_sampler = GpsDof::frame_sampler_from_name(sampler.c_str());
 +		if (fx.frame_sampler < 0)
@@ -1303,7 +1307,7 @@ index a1cb403..305c931 100644
  	if (!settings.sorted_model_output_path.empty())
  	{
 diff --git a/src/parse_args.cuh b/src/parse_args.cuh
-index 873941e..300953d 100644
+index 873941e..9cf56e9 100644
 --- a/src/parse_args.cuh
 +++ b/src/parse_args.cuh
 @@ -149,6 +149,7 @@ RenderSettings parseCommandLine(int argc, char** argv) {
@@ -1319,16 +1323,16 @@ index 873941e..300953d 100644
              settings.camera_effects.interleaved = false;
          }
 +        else if (arg == "--frame-sampler") {
-+            // [gps-dof 0008] --frame-sampler ld|random|ld_fixed_jitter: frame-indexed low-discrepancy CP shift
-+            // and shutter phase (default "ld"), patch 0007's independent per-frame draws ("random"), or
-+            // "ld" with the within-cell lens jitter fixed per run ("ld_fixed_jitter", experimental)
++            // [gps-dof 0008] --frame-sampler ld_fixed_jitter|ld|random: frame-indexed R2 CP shift with the lens
++            // jitter fixed per run and golden-ratio shutter phase (default "ld_fixed_jitter"), the same with a
++            // per-frame jitter ("ld"), or patch 0007's independent per-frame draws ("random")
 +            const std::string v = argv[++i];
 +            const int smp = GpsDof::frame_sampler_from_name(v.c_str());
-+            if (smp < 0) std::cout << "--frame-sampler expects ld, random or ld_fixed_jitter (got " << v << "), using ld\n";
-+            settings.camera_effects.frame_sampler = smp < 0 ? GPSDOF_SAMPLER_LD : smp;
++            if (smp < 0) std::cout << "--frame-sampler expects ld_fixed_jitter, ld or random (got " << v << "), using ld_fixed_jitter\n";
++            settings.camera_effects.frame_sampler = smp < 0 ? GPSDOF_SAMPLER_LD_FIXED_JITTER : smp;
 +        }
 +        else if (arg == "--sampler-seed") {
-+            // [gps-dof 0008] --sampler-seed <uint32>: viewer seed of the per-run offsets of the "ld" sampler
++            // [gps-dof 0008] --sampler-seed <uint32>: viewer seed of the per-run offsets / jitter of the "ld*" samplers
 +            // (default: drawn at startup; the headless runner uses the job "seed" instead)
 +            settings.camera_effects.run_seed = static_cast<uint32_t>(std::stoul(argv[++i]));
 +            settings.camera_effects.run_seed_fixed = true;

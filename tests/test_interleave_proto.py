@@ -126,6 +126,17 @@ def test_random_sampler_ignores_frame_index_and_offsets():
                 assert np.array_equal(got[0], ref[0]) and np.array_equal(got[1], ref[1])
 
 
+def test_default_sampler_is_ld_fixed_jitter():
+    off = run_offsets(8)
+    for R in (1, 2, 4):
+        a = make_samples(R, 0.2, 31, 6, off)
+        b = make_samples(R, 0.2, 31, 6, off, "ld_fixed_jitter")
+        assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+        A = make_samples_batch(R, 0.2, np.array([31, 32], dtype=np.uint64), run_offsets=off)
+        B = make_samples_batch(R, 0.2, np.array([31, 32], dtype=np.uint64), run_offsets=off, sampler="ld_fixed_jitter")
+        assert np.array_equal(A[0], B[0]) and np.array_equal(A[1], B[1])
+
+
 def test_unknown_sampler_rejected():
     try:
         make_samples(2, 0.1, 1, sampler="sobol")

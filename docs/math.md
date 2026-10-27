@@ -395,56 +395,74 @@ first-order covariance term is expected to be negligible. E0 (interleaved R = 1 
 
 Sec. 11.3 stratifies the R² samples *within* a frame; patch 0007 drew every frame
 independently, so the 64-frame average is plain Monte Carlo across frames, RMSE ∝ F^(−1/2).
-Patch 0008 (`frame_sampler: "ld"`, the default) indexes the per-frame randomisation by the
-frame number f = 0, 1, … instead:
+Patch 0008 indexes the per-frame randomisation by the frame number f = 0, 1, … instead.
+Three samplers (`frame_sampler`), all with the same per-frame splitmix64(frame_seed) stream
+for the shutter permutation:
 
-* Cranley–Patterson shift (s_x, s_y) = frac(f·α + o) with α = (1/φ₂, 1/φ₂²) =
-  (0.7548776662466927, 0.5698402909980532), φ₂ = 1.32471… the plastic number (the R2
-  sequence; Roberts 2018), o a per-run random offset;
-* shutter strata t_k = (k + o_f)/n with one phase per frame, o_f = frac(f/φ + u), φ the golden
-  ratio; the within-cell lens jitter and the shutter permutation still come from
-  splitmix64(frame_seed) as in 0007.
+| sampler | CP shift (s_x, s_y) | within-cell lens jitter | shutter strata t_k |
+|---|---|---|---|
+| `random` (= 0007) | uniform() per frame | uniform() per frame | (k + uniform())/n |
+| `ld` | frac(f·α + o) | uniform() per frame | (k + o_f)/n |
+| `ld_fixed_jitter` (**default**) | frac(f·α + o) | fixed per run | (k + o_f)/n |
 
-**Per-frame unbiasedness is untouched.** o and u are uniform, so frac(f·α + o) is uniform on
-[0, 1)² and o_f is uniform on [0, 1) for every fixed f: each frame, taken alone, has exactly
-the distribution of Sec. 11.3 (each class: a uniform on the disc, t uniform, a ⟂ t through the
-independent permutation). Only the *joint* distribution of the frames changes; E[frame] and
-hence the expectation of every frame average are those of 0007. `frame_sampler: "random"`
-reproduces 0007 bit for bit.
+with α = (1/φ₂, 1/φ₂²) = (0.7548776662466927, 0.5698402909980532), φ₂ = 1.32471… the
+plastic number (the R2 sequence; Roberts 2018), o_f = frac(f/φ + u), φ the golden ratio, and
+the per-run random offsets (o, u) and per-run jitter drawn from the run seed (headless: the
+job seed; viewer: a start-up seed).
+
+**Why the jitter has to be fixed per run.** A jittered cell sample is uniform in its cell
+whatever the shift. If the jitter is redrawn independently every frame (`ld`), then,
+conditional on any sequence of shifts, the lens samples of different frames are independent
+and each is uniform: the lens samples stay i.i.d. across frames (for R = 1 exactly i.i.d.
+uniform on the disc) and the frame errors average like plain Monte Carlo — the R2 shift buys
+nothing in the lens dimension. Stratification *across* frames requires the jitter to be
+fixed per run while the R2 shift moves it: then class s's lens samples over the frames are
+the shifted R2 sequence frac(c_s + f·α + o), c_s = (i_s + j_s)/R, and the concentric map,
+which is area preserving and piecewise smooth, carries the low discrepancy to the disc. The
+shutter phase needs no jitter: frame f contributes (k + o_f)/n, so the union over frames is n
+interleaved copies of the golden-ratio sequence. This is what `ld_fixed_jitter` does; `ld`
+(per-frame jitter) improves the shutter only.
+
+**Unbiasedness and consistency.** For every fixed f the offsets o, u and the per-run jitter
+are uniform, so each frame, taken alone and averaged over runs, has exactly the distribution
+of Sec. 11.3 (each class: a uniform on the disc, t uniform, a ⟂ t through the independent
+permutation); E[frame] and hence the expectation of every frame average are those of 0007 —
+the estimator is unbiased over runs. Within one run the frames are deterministic functions of
+the fixed jitter and offsets, but the per-class sequences are uniformly distributed modulo 1
+(Weyl), so the frame average of a Riemann-integrable integrand converges to the integral: the
+estimator is consistent within a run. Within a frame the samples remain stratified (one per
+shifted cell, one per shutter stratum).
 
 **Why it reduces the 64-frame error.** Kronecker sequences {f·α} with badly approximable α
 have star discrepancy D*_F = O(log F / F) in 1D (golden ratio: by the three-distance theorem
-the F points split [0, 1) into gaps of at most three lengths) and, for the R2 α, close to
-the best known Kronecker discrepancy in 2D. By Koksma–Hlawka the error of an F-frame average
-of a bounded-variation function of the per-frame offset is ≤ V · D*_F, i.e. O(log F / F)
-instead of the O(F^(−1/2)) of independent frames — the frames' errors become negatively
-correlated. In the shutter dimension this applies directly: frame f contributes the n points
-(k + o_f)/n, so the union over frames is n interleaved copies of the golden-ratio sequence,
-and the per-pixel shutter integrand (a moving edge, a streak profile) is of bounded
-variation. The host test measures a 10× lower 64-frame RMS error than "random" on smooth and
-step shutter integrands at R = 2 (`tests/test_camera_effects_parity.py`,
-`check_ld_convergence`).
+the F points split [0, 1) into gaps of at most three lengths) and, for the R2 α, close to the
+best known Kronecker discrepancy in 2D. By Koksma–Hlawka the error of an F-frame average of a
+bounded-variation integrand is ≤ V · D*_F, i.e. O(log F / F) (2D: O(log² F / F)) instead of
+the O(F^(−1/2)) of independent frames — the frames' errors become negatively correlated.
 
-**Caveat (found while implementing 0008): the lens dimension does not gain with the
-specified jitter.** A jittered cell sample is uniform in its cell whatever the shift, and the
-jitter is redrawn independently every frame, so conditional on any sequence of shifts the
-lens samples of different frames are still independent and the frame errors are those of
-"random" (R = 1 is the extreme case: the lens sample is then exactly i.i.d. uniform per
-frame). Measured 64-frame RMS error ratio ld / random on smooth and edge lens integrands
-(64–96 runs): 0.85–1.25 for R = 1, 2, 4, i.e. no gain beyond the noise. The variant
-`frame_sampler: "ld_fixed_jitter"` (experimental, opt in) fixes the within-cell jitter per
-run (a second splitmix64 stream seeded from the run offset)
-so that the lens samples of class s over frames are the shifted R2 sequence
-frac(c_s + f·α + o); the concentric map is area preserving and piecewise smooth, so the low
-discrepancy carries over to the disc. It keeps per-frame unbiasedness (o uniform) and the
-within-frame stratification (one sample per shifted cell), and lowers the 64-frame lens
-error to 0.3× of "random" at R = 2 in the same test (0.13–0.75× across R = 1, 2, 4 and
-smooth / edge / disc-indicator integrands). What E1-style runs should show: mbcam* jobs
-(shutter) should gain with "ld"; dof* jobs (lens) only with "ld_fixed_jitter".
+**Measured** (`python prototype/ld_study.py`: 64 frames, 96 runs, headless conventions;
+64-frame RMS error as a ratio to `random`, min–max over the lens integrands
+(a_x + 0.3)², cos 3a_y, [a_x > 0.2], [|a − (0.3, 0)| < 0.4] and the shutter integrands
+sin 2πt, [t < 0.37]):
 
-Interaction with the interleaving: all R² classes of a frame share the shift, so class s's
-samples over frames are a shifted copy of one sequence; the classes stay stratified against
-each other within each frame. The viewer uses f = `settings.frame` (any window of consecutive
-frames of a Kronecker sequence is again low-discrepancy, so restarting the accumulation does
-not need f = 0); the headless runner uses f = index of the averaged frame and
-o, u = run_offsets(job seed) (both echoed in the report).
+| R | sampler | lens | shutter |
+|---|---|---|---|
+| 1 | `ld` | 0.84–1.16 | 0.15–0.17 |
+| 1 | `ld_fixed_jitter` | 0.17–0.42 | 0.15–0.17 |
+| 2 | `ld` | 0.85–1.14 | 0.00–0.18 |
+| 2 | `ld_fixed_jitter` | 0.15–0.43 | 0.00–0.18 |
+| 4 | `ld` | 1.03–1.24 | 0.00–0.30 |
+| 4 | `ld_fixed_jitter` | 0.18–0.79 | 0.00–0.30 |
+
+(The 0.00 is sin 2πt, which n ≥ 2 equally spaced strata integrate exactly in every frame.)
+`ld` is within noise of `random` on the lens; `ld_fixed_jitter` gains on both dimensions.
+`tests/test_camera_effects_parity.py` (`check_ld_convergence`) re-checks the R = 2 case on
+the C++ generator. What E1-style runs should show: mbcam* jobs (shutter) gain with both
+`ld` samplers, dof* jobs (lens) only with `ld_fixed_jitter`. `frame_sampler: "random"`
+reproduces 0007 bit for bit (E0 cross-check against `shared_sample.py --sampler random`).
+
+Interaction with the interleaving: all R² classes of a frame share the shift, so the classes
+stay stratified against each other within each frame. The viewer uses f = `settings.frame`
+(any window of consecutive frames of a Kronecker sequence is again low-discrepancy, so
+restarting the accumulation does not need f = 0); the headless runner uses f = index of the
+averaged frame and o, u, jitter from run_offsets(job seed) (echoed in the report).

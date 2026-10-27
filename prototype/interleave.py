@@ -20,12 +20,13 @@ All integer arithmetic is unsigned 64-bit and wraps modulo 2^64.
 
    Known answer: state 0 -> first next() = 0xE220A8397B1DCDAF.
 
-2. make_samples(R, aperture, frame_seed, frame_index=0, run_offsets=(0, 0, 0), sampler="ld"):
+2. make_samples(R, aperture, frame_seed, frame_index=0, run_offsets=(0, 0, 0),
+                sampler="ld_fixed_jitter"):
        R = 4 if R >= 4 else (2 if R >= 2 else 1);  n = R*R;  f = frame_index (uint32)
        (the full sequence below is always drawn, also when aperture == 0, for both samplers)
        rx = uniform(); ry = uniform()                one Cranley-Patterson shift per frame:
          sampler "random" (patch 0007):  (sx, sy) = (rx, ry)
-         sampler "ld" (patch 0008):      sx = frac(f * 0.7548776662466927 + ox)
+         sampler "ld*" (patch 0008):     sx = frac(f * 0.7548776662466927 + ox)
                                          sy = frac(f * 0.5698402909980532 + oy)   (R2 sequence;
                                          rx, ry drawn and discarded)
        for s in 0 .. n-1:
@@ -37,7 +38,7 @@ All integer arithmetic is unsigned 64-bit and wraps modulo 2^64.
        with A = double(float32(aperture)) (the kernel stores the aperture as a float)
        for k in 0 .. n-1:  v = uniform()
            "random": tt[k] = (k + v) / n                                   jittered shutter strata
-           "ld":     tt[k] = (k + o_f) / n,  o_f = frac(f * 0.6180339887498949 + u)   (v discarded)
+           "ld*":    tt[k] = (k + o_f) / n,  o_f = frac(f * 0.6180339887498949 + u)   (v discarded)
        for k in n-1 down to 1:                                             Fisher-Yates
            j = next() % (k + 1);  swap(tt[k], tt[j])
        shutter[s] = float32(tt[s])
@@ -47,11 +48,12 @@ All integer arithmetic is unsigned 64-bit and wraps modulo 2^64.
    In "ld" the jitter (jx, jy) and the permutation are exactly the "random" ones of the
    same frame_seed; only the CP shift and the shutter offsets change. "random" is
    bit-identical to patch 0007's make_samples(R, aperture, frame_seed).
-   sampler "ld_fixed_jitter" (experimental) is "ld" except that every (jx, jy) is replaced
+   sampler "ld_fixed_jitter" (the default) is "ld" except that every (jx, jy) is replaced
    by the next two uniform() of SplitMix64 with 64-bit state int(ox * 2^53) (the frame
-   stream still draws and discards its own jx, jy). A fresh jitter per frame makes the
-   lens samples of consecutive frames independent whatever the CP shift, so plain "ld"
-   only improves the shutter dimension (docs/math.md Sec. 11.7).
+   stream still draws and discards its own jx, jy). A fresh jitter per frame keeps the
+   lens samples i.i.d. across frames whatever the CP shift, so plain "ld" only improves
+   the shutter dimension; stratification across frames needs the jitter fixed per run
+   while the R2 shift moves it (docs/math.md Sec. 11.7).
 
    ``concentric`` is Shirley-Chiu (same as reference/lens_sampling.py::concentric_disc)::
 
@@ -172,12 +174,13 @@ def ld_shift(frame_index: int, run_offsets=(0.0, 0.0, 0.0)):
 
 
 def make_samples(R: int, aperture: float, frame_seed: int, frame_index: int = 0,
-                 run_offsets=(0.0, 0.0, 0.0), sampler: str = "ld"):
+                 run_offsets=(0.0, 0.0, 0.0), sampler: str = "ld_fixed_jitter"):
     """R*R stratified lens samples (radius ``aperture``) and shutter times.
 
     ``sampler="random"`` is patch 0007 (frame_index / run_offsets ignored); ``"ld"``
-    (default, patch 0008) takes the Cranley-Patterson shift and the shutter phase from
-    the R2 / golden-ratio sequences at ``frame_index`` plus ``run_offsets``.
+    (patch 0008) takes the Cranley-Patterson shift and the shutter phase from the R2 /
+    golden-ratio sequences at ``frame_index`` plus ``run_offsets``; ``"ld_fixed_jitter"``
+    (default) also fixes the within-cell lens jitter per run.
     Returns (lens (R*R, 2) float32, shutter (R*R,) float32); index = pixel class.
     """
     ld = _check_sampler(sampler)
@@ -246,7 +249,7 @@ def _concentric_vec(ux, uy):
 
 
 def make_samples_batch(R: int, aperture: float, frame_seeds, frame_indices=None,
-                       run_offsets=(0.0, 0.0, 0.0), sampler: str = "ld"):
+                       run_offsets=(0.0, 0.0, 0.0), sampler: str = "ld_fixed_jitter"):
     """``make_samples`` for an array of frame seeds: lens (F, R*R, 2), shutter (F, R*R), float32.
 
     ``frame_indices`` (one per seed; default 0, 1, ..., F-1) and ``run_offsets`` are used by

@@ -16,7 +16,7 @@ fine too.
       "camera": {"position": [..], "rotation": [[..],[..],[..]]},   // optional pose override (3DGS convention)
       "frames": 16,                             // progressive frames averaged into the output
       "warmup_frames": 4,                       // rendered first, not averaged, not timed
-      "seed": 7,                                // decorrelates jobs; also seeds the "ld" run offsets (patch 0008)
+      "seed": 7,                                // decorrelates jobs; also seeds the "ld*" run offsets / jitter (patch 0008)
       "supersampling_factor": 2,
       "occlusion_culling": false,
       "hierarchical_culling": true,
@@ -38,7 +38,7 @@ fine too.
       },
       "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
       "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional (default 2 since 0008)
-      "frame_sampler": "ld",                    // patch 0008: "ld" | "random" (= 0007) | "ld_fixed_jitter"; optional
+      "frame_sampler": "ld_fixed_jitter",       // patch 0008: "ld_fixed_jitter" (default) | "ld" | "random" (= 0007); optional
       "reference": {"samples": 256}             // used by render_reference.py only
     }
   ]
@@ -102,9 +102,9 @@ Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's fiel
 ## Patch 0008 fields
 
 - Default R is 2 (`interleave` absent, `--interleave` not given).
-- `"frame_sampler": "ld" | "random" | "ld_fixed_jitter"` — how the R^2 lens / shutter samples change from frame to frame (`--frame-sampler` sets the default for all jobs; default `ld`). Unknown values are rejected and the job is skipped. Only interleaved jobs use it.
+- `"frame_sampler": "ld_fixed_jitter" | "ld" | "random"` — how the R^2 lens / shutter samples change from frame to frame (`--frame-sampler` sets the default for all jobs; default `ld_fixed_jitter`). Unknown values are rejected and the job is skipped. Only interleaved jobs use it.
   - `random` reproduces patch 0007 bit for bit: every frame draws its own Cranley–Patterson shift and shutter jitter from `splitmix64(frame_seed)`. Use it for the E0 cross-check against `shared_sample.py --sampler random`.
   - `ld`: averaged frame `f = 0, 1, …, frames-1` (warm-up frames use `f = 0`) gets the CP shift `(sx, sy) = frac(f · (0.7548776662466927, 0.5698402909980532) + (ox, oy))` (R2 sequence) and the shutter strata `tt[k] = (k + o_f) / n`, `o_f = frac(f · 0.6180339887498949 + u_run)`; the within-cell lens jitter and the shutter permutation are still drawn from `splitmix64(frame_seed)` exactly as in `random`. The run offsets `(ox, oy, u_run)` are the first three `uniform()` of `splitmix64(uint32(seed))` with the job's `seed`.
-  - `ld_fixed_jitter` (experimental): `ld`, but the within-cell lens jitter is fixed for the run (second splitmix64 stream with state `uint64(ox · 2^53)`), so the lens samples of a class also form a shifted R2 sequence over frames. With plain `ld` the per-frame jitter keeps the lens samples of consecutive frames independent, so only the shutter dimension gains (`docs/math.md` Sec. 11.7).
+  - `ld_fixed_jitter` (default): `ld`, but the within-cell lens jitter is fixed for the run (second splitmix64 stream with state `uint64(ox · 2^53)`), so the lens samples of a class form a shifted R2 sequence over frames. With plain `ld` the per-frame jitter keeps the lens samples i.i.d. across frames, so only the shutter dimension gains (`docs/math.md` Sec. 11.7).
 - Report fields added: `frame_sampler`, `frame_index` (per averaged frame, next to `frame_seeds`), `run_seed` (= `uint32(seed)`), `run_offsets` (`[ox, oy, u_run]`, doubles that round-trip exactly through the JSON); `effects` and `run_summary.json` also carry `frame_sampler`. `prototype/interleave.py::make_samples(R, aperture, frame_seeds[k], frame_index[k], run_offsets, frame_sampler)` replays every averaged frame bit for bit.
 - The viewer uses `f = settings.frame` and run offsets from a seed drawn at start-up (printed; `--sampler-seed N` fixes it).

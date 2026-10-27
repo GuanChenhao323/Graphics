@@ -321,7 +321,7 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
     lens samples); frame f of the sequence uses interleave.make_samples(R, aperture,
     frame_seed0 + f, frame_index=f, run_offsets=run_offsets, sampler=sampler) for its lens
     samples. ``sampler`` defaults to "random" (patch 0007), so that results/multilayer and the
-    other prototype experiments stay reproducible; "ld" is the patch-0008 GPS default.
+    other prototype experiments stay reproducible; "ld_fixed_jitter" is the patch-0008 GPS default.
     """
     from dof_footprint import blur_footprint
     from interleave import clamp_R, class_of, make_samples_batch, shifted_mean

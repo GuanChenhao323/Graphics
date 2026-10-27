@@ -294,5 +294,5 @@ R = 2" budget of plan v2 E4; R = 4 has ≈ 4× the class-test work.
 (headless: averaged frame 0, 1, …; warm-up frames 0) else `settings.frame` (viewer); run
 offsets = `run_offsets(settings.camera_effects.run_seed)` (headless: job `seed`; viewer:
 `std::random_device` at start-up, printed, `--sampler-seed` fixes it). `frame_sampler`:
-`ld` (default), `random` (= 0007 bit for bit), `ld_fixed_jitter` (experimental; the lens
-jitter fixed per run — plain `ld` only improves the shutter dimension, see math.md 11.7).
+`ld_fixed_jitter` (default; R2 shift with the lens jitter fixed per run), `ld` (per-frame
+jitter — improves the shutter dimension only, see math.md 11.7), `random` (= 0007 bit for bit).
