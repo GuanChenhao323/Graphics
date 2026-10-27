@@ -4,6 +4,17 @@
 
 ---
 
+## 2026-10-26（晚）— 方案 v2 实现合入 main（patch 0007 + T3b + 评估管线），等待 GPU
+
+三个并行分支（dof-kernel / dof-proto / dof-eval）无冲突合入。合并树上全部 CPU 验证通过：7 个 patch 在干净树上 `git am` 成功；clang 语法检查 29/29；`tests/test_camera_effects_parity.py --require-twin` 全部通过（splitmix64 流 C++ 与 Python 逐位一致，样本误差 4e-9，快门置换一致，每个 xy 期望接受候选 1.0007）；`tests/test_interleave_proto.py` 11/11；`tests/test_pipeline_cpu.py`、`tests/test_reference_cpu.py`、`prototype/test_gps_proto.py` 通过。
+
+- **patch 0007**（`docs/math.md` §11）：交错采样 kernel，类循环以模板 `splatGaussianPointInterleaved<R, MOTION>` 展开（R ∈ {1,2,4}）；预处理用所有类的并集包围盒；v1 路径保留为 `method: moment`。偏离方案的两点：景深下 BVH 剔除绕过而非外扩（剪切视锥的并集不是视锥）；kernel 只平移均值、保留中心相机的 Σ 与 SH 颜色，而 `shared_sample.py` 是整机移动，E0 恰好测这个差别。
+- **T3b**（`results/multilayer/`，72 组多层配置）：交错 R=1/2/4 不透明度质量 0.99–1.01、RMSE 在噪声底（无偏）；v1 矩匹配 1.05–2.65× 偏不透明且不收敛；逐点偏移 1.2–4.5×。R=2/4 比 R=1 在 4 帧时高约 4 dB。判据 A–D 全部通过（见 `results/multilayer/README.md` 中对判据的修订说明）。
+- **评估管线**：`methods:` 扇出、`crops:` 指标、`reference_from:` 参考复用、`baselines:`、`scenes:`；E0/E1/E3/E4 配置；`scripts/run_e0_e1.sh`、`run_e3_e4.sh`。字段说明见 `docs/headless_jobs.md`。
+- **下一步（SSH agent）**：按 `docs/plan_v2_interleaved.md` §5 从 **E0** 开始：编译 patch 0007，`interleaved R=1` 与 `shared_sample.py` 在 c050 dof16 / c000 mbcam48 上 64 帧对拍，差 ≤ 0.3 dB 再跑 E1。注意 `scripts/run_e0_e1.sh` 需要设置服务器上 T4/mb_ablation 的运行目录（`T4_RUN` / `MB_RUN`），E3 的 crop 坐标是从缩略图估的，需在服务器上微调。
+
+---
+
 ## 2026-10-26（方案侧）— 决定：主线改为交错采样，矩匹配降为基线
 
 - 审查了 patch 0001–0006、`reference/cameras.py`、评估流程：实现正确，T4 的偏差是算法层面的（逐高斯模糊 = 「期望的乘积」，物理是「乘积的期望」），推断成立。

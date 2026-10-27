@@ -87,3 +87,12 @@ python reference/render_reference.py --jobs runs/x/jobs_ref.json --model-path da
 ```
 
 Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's field of view.
+
+
+## Plan v2 fields (patch 0007)
+
+- `"method": "interleaved" | "moment"` — default `interleaved`. `moment` is the v1 per-Gaussian moment-matching baseline.
+- `"interleave": 1 | 2 | 4` — class pattern size R (default 4). Other values are rejected and the job is skipped. Not allowed together with `"method": "moment"`.
+- `occlusion_culling` now **defaults to false** whenever the job has a `dof` or motion block (it was always on before). Jobs that set it explicitly are unaffected.
+- Report fields added: `method`, `interleave`, `frame_method`, `frame_interleave`, `frame_seeds` (seed of `make_samples` per averaged frame); `effects` and `run_summary.json` also carry `method`/`interleave`.
+- Under DoF the BVH hierarchical culling is bypassed (the sheared lens frusta do not form a frustum); the report's `hierarchical_culling` shows the effective value.

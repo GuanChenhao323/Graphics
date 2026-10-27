@@ -19,13 +19,15 @@ which GPS's unchanged Poisson opacity correction then renders without bias in op
 | T1 build + timing | **PASS**: nvcc build OK; bicycle 1920×1276, 2×2 SS: 5.45 ms/frame (A100); GPS vs gsplat pinhole 36.4 dB | `results/week1/t1/` |
 | T2 reference convergence | **PASS**: PSNR(N=64 vs 256) 43.3–59.0 dB on all 12 DoF references | `results/week1/t4/ref_convergence/` |
 | T3 prototype bias experiment (CPU) | **PASS** (revised criteria, see below) | `results/bias/` |
-| T4 CUDA DoF | speed **PASS** (DoF/pinhole 0.92–1.06); quality: 31.6 / 29.3 / 26.8 dB at CoC 4/8/16 px, **systematic bias** from per-Gaussian blur of stacked opaque Gaussians (blurred foreground too opaque) — open question for the plan | `results/week1/` |
+| T4 CUDA DoF (v1 moment matching) | speed **PASS** (DoF/pinhole 0.92–1.06); quality: 31.6 / 29.3 / 26.8 dB at CoC 4/8/16 px, **systematic bias** from per-Gaussian blur of stacked opaque Gaussians — resolved by plan v2 (below); v1 is now the DOF-GS-style baseline | `results/week1/` |
 | CUDA patches (DoF, motion blur, GUI, headless runner) | compiled with nvcc 12.9 (sm_80); headless runner verified on GPU; viewer not built (no display) | `patches/` |
 | Motion blur (camera, object) | speed PASS (0.95–1.03× pinhole); quality 26.5 / 22.8 dB (camera 16 / 48 px), 33.2 dB (object) — same stacked-opacity bias as DoF, stronger. A **shared shutter sample per frame** (emulated with plain GPS) reaches 35–38 dB at 64 frames | `results/mb_ablation/` |
 | Ablations (no DoF) | scaled cutoff keeps brightness (fixed 1/255: 8× darker bias); K=1 2× slower; occlusion culling slower on A100 | `results/mb_ablation/summary.md` |
 | Scaling (pinhole vs motion blur) | 2.5 M – 98 M Gaussians: 5.3 → 13.6 ms (A100, 1080p, 2×2 SS), motion blur ≤ +7 % | `results/scaling_mb/` |
 | Shared-sample estimator (one lens/shutter sample per frame, plain GPS + patch 0006) | 64 frames: 36.0–36.5 dB for every DoF / camera-MB setting (current scheme 22.8–31.6 dB); strong ghosting at 4 frames — motivates a stratified hybrid, see daily notes Sec. 17 | `results/shared_sample/`, `eval/tools/shared_sample.py` |
-| DoF+MB, DoF ablations, baselines | waiting for the DoF-scheme decision | `eval/configs/` |
+| **Plan v2: interleaved lens/shutter sampling** (patch 0007, CPU-verified, **not yet run on GPU**) | kernel: per-class candidate splatting, R ∈ {1,2,4}, CLI/headless/GUI switches; parity C++↔Python bit-exact; clang 29/29 | `patches/0007-*`, `docs/math.md` §11 |
+| T3b stacked-Gaussian prototype (CPU, 72 configs) | interleaved R=1/2/4: mass ratio 0.99–1.01, RMSE at noise floor (unbiased); v1 moment matching 1.05–2.65× too opaque; per-point offset 1.2–4.5× | `results/multilayer/` |
+| E0–E4 experiment pipeline | `methods:` fan-out, crop metrics, per-method plots, `scripts/run_e0_e1.sh` / `run_e3_e4.sh` — **next: SSH agent runs E0 first** (plan v2 §5) | `eval/configs/e*_*.yaml` |
 
 T3 in one paragraph: our method conserves opacity mass (0.980–0.997 of the analytic
 value in 21 configurations); per-point lens offsets (classic stochastic rasterisation)
