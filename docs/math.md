@@ -317,10 +317,32 @@ as for pinhole GPS. In focus (all μ_{i,s} equal) exactly one class matches — 
 the common pixel — and the method is pinhole GPS (R = 1 always has the single candidate of
 class 0). The host emulation of the kernel loop measures 1.0007 accepted candidates per
 sample over random footprints, defocus and motion (`tests/cpp/test_camera_effects.cpp
-selfcheck`). The extra cost is R² × (two FMAs, a floor and a mask compare) per sample, plus
-one reciprocal per candidate under motion blur; λ, the K grouping, the workload
-distributor and the expected number of atomics are unchanged. Rejections at the tile
-rectangle grow only through the larger union bounds (Sec. 11.6).
+selfcheck`; 0.995–1.000 with the patch-0008 test set, which adds motion-only cases and
+counts the tile-box rejections). λ, the K grouping, the workload distributor and the
+expected number of atomics are unchanged. Rejections at the tile rectangle grow only
+through the larger union bounds (Sec. 11.6).
+
+**Cost, class test first (patch 0008).** The candidates differ only by the per-class offset
+off_s = a_s · c_i (lens part; c_i = f·g(z_i) is per Gaussian) plus t_s·(p_close − p_open)
+under motion, so the kernel orders the work by cost:
+
+1. once per xy: q₀ = μ_base + L·xy (2 FMA; μ_base = p_close, or p_open under motion);
+2. per class s: q_s = q₀ + off_s (2 FMA from the `__constant__` table, 2 more under motion;
+   under motion *and* DoF also g(z_s) = clamp(1/z_f − 1/z_s), one reciprocal), then only
+   floor(q_s) mod R is needed: 2 round-down adds (`v + 1.5·2²³`, whose low mantissa bits are
+   floor(v) mod 2²²) and a mask compare — the class test;
+3. only for accepted classes (≈ 1 per xy): recompute q_s bit-identically, μ_s, the
+   tile-aligned 3σ bounds at μ_s, δ, `gaussian_value`, the 1/255 test, the depth (under
+   motion) and the `atomicMin` — exactly pinhole GPS's per-sample work.
+
+So the extra work per sample is ≈ R² × 6–7 instructions (R² × 10–12 with motion and DoF)
+plus one bounds computation, with no extra memory traffic: the expected number of image
+reads and atomics stays one. Patch 0007 did the full bounds / mean work per candidate and,
+more importantly, kept all classes' means and bounds live across the sample loop (152
+registers instead of 51; occupancy, not the R² loop, dominated). Patch 0008 keeps per-class
+values out of registers (constant-bank operands, explicit fmaf that cannot be hoisted, a
+run-time class index in the accept loop) and gives every mode its own kernel; see
+`docs/gps_notes.md`, "Patch 0008".
 
 ### 11.5 The one approximation: covariance and colour of the centre camera
 
@@ -361,3 +383,68 @@ first-order covariance term is expected to be negligible. E0 (interleaved R = 1 
   (`--samples-per-pixel`) of a pixel share its class. Using the pass index as an extra
   class dimension is the optional extension of plan v2 Sec. 2.5.
 * The v1 baseline (Sec. 3–7) is unchanged behind `interleaved = false`.
+* Patch 0008 moved the interleaved path into separate kernels (`preprocessGaussiansKernel<true>`,
+  `splatGaussianPointsKernelInterleaved<R, MOTION>`, picked on the host) with its own
+  `loadAndTransformGaussianInterleaved`; the pinhole / moment kernels are the patch-0006 code
+  again. The per-frame samples live in `__constant__` memory (`InterleaveSamples`: f·(a_x, −a_y)
+  and t_s), and the splat loop is the class-test-first loop of Sec. 11.4. Under
+  `ENABLE_IMMEDIATE_SPLATTING` the interleaved preprocess kernel never splats immediately;
+  small Gaussians go through the interleaved splat kernel.
+
+### 11.7 Frame-indexed stratification across frames (patch 0008)
+
+Sec. 11.3 stratifies the R² samples *within* a frame; patch 0007 drew every frame
+independently, so the 64-frame average is plain Monte Carlo across frames, RMSE ∝ F^(−1/2).
+Patch 0008 (`frame_sampler: "ld"`, the default) indexes the per-frame randomisation by the
+frame number f = 0, 1, … instead:
+
+* Cranley–Patterson shift (s_x, s_y) = frac(f·α + o) with α = (1/φ₂, 1/φ₂²) =
+  (0.7548776662466927, 0.5698402909980532), φ₂ = 1.32471… the plastic number (the R2
+  sequence; Roberts 2018), o a per-run random offset;
+* shutter strata t_k = (k + o_f)/n with one phase per frame, o_f = frac(f/φ + u), φ the golden
+  ratio; the within-cell lens jitter and the shutter permutation still come from
+  splitmix64(frame_seed) as in 0007.
+
+**Per-frame unbiasedness is untouched.** o and u are uniform, so frac(f·α + o) is uniform on
+[0, 1)² and o_f is uniform on [0, 1) for every fixed f: each frame, taken alone, has exactly
+the distribution of Sec. 11.3 (each class: a uniform on the disc, t uniform, a ⟂ t through the
+independent permutation). Only the *joint* distribution of the frames changes; E[frame] and
+hence the expectation of every frame average are those of 0007. `frame_sampler: "random"`
+reproduces 0007 bit for bit.
+
+**Why it reduces the 64-frame error.** Kronecker sequences {f·α} with badly approximable α
+have star discrepancy D*_F = O(log F / F) in 1D (golden ratio: by the three-distance theorem
+the F points split [0, 1) into gaps of at most three lengths) and, for the R2 α, close to
+the best known Kronecker discrepancy in 2D. By Koksma–Hlawka the error of an F-frame average
+of a bounded-variation function of the per-frame offset is ≤ V · D*_F, i.e. O(log F / F)
+instead of the O(F^(−1/2)) of independent frames — the frames' errors become negatively
+correlated. In the shutter dimension this applies directly: frame f contributes the n points
+(k + o_f)/n, so the union over frames is n interleaved copies of the golden-ratio sequence,
+and the per-pixel shutter integrand (a moving edge, a streak profile) is of bounded
+variation. The host test measures a 10× lower 64-frame RMS error than "random" on smooth and
+step shutter integrands at R = 2 (`tests/test_camera_effects_parity.py`,
+`check_ld_convergence`).
+
+**Caveat (found while implementing 0008): the lens dimension does not gain with the
+specified jitter.** A jittered cell sample is uniform in its cell whatever the shift, and the
+jitter is redrawn independently every frame, so conditional on any sequence of shifts the
+lens samples of different frames are still independent and the frame errors are those of
+"random" (R = 1 is the extreme case: the lens sample is then exactly i.i.d. uniform per
+frame). Measured 64-frame RMS error ratio ld / random on smooth and edge lens integrands
+(64–96 runs): 0.85–1.25 for R = 1, 2, 4, i.e. no gain beyond the noise. The variant
+`frame_sampler: "ld_fixed_jitter"` (experimental, opt in) fixes the within-cell jitter per
+run (a second splitmix64 stream seeded from the run offset)
+so that the lens samples of class s over frames are the shifted R2 sequence
+frac(c_s + f·α + o); the concentric map is area preserving and piecewise smooth, so the low
+discrepancy carries over to the disc. It keeps per-frame unbiasedness (o uniform) and the
+within-frame stratification (one sample per shifted cell), and lowers the 64-frame lens
+error to 0.3× of "random" at R = 2 in the same test (0.13–0.75× across R = 1, 2, 4 and
+smooth / edge / disc-indicator integrands). What E1-style runs should show: mbcam* jobs
+(shutter) should gain with "ld"; dof* jobs (lens) only with "ld_fixed_jitter".
+
+Interaction with the interleaving: all R² classes of a frame share the shift, so class s's
+samples over frames are a shifted copy of one sequence; the classes stay stratified against
+each other within each frame. The viewer uses f = `settings.frame` (any window of consecutive
+frames of a Kronecker sequence is again low-discrepancy, so restarting the accumulation does
+not need f = 0); the headless runner uses f = index of the averaged frame and
+o, u = run_offsets(job seed) (both echoed in the report).
