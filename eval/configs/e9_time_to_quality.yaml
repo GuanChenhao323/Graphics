@@ -29,6 +29,14 @@ effects:
   - name: mbcam48
     motion: {camera_shift_px: 48}
     reference_samples: 128
+  # the same effects without GPS's CoC / motion clamps (the reference never clamps). With auto focus the
+  # tiled x16 scene focuses at z_f ~ 129 while its nearest content is at z ~ 4, so the clamps (64 / 256 px)
+  # cap the blur of near content and every GPS method plateaus below the reference (daily 10-27 Sec. 19)
+  - name: dof16nc
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 100000}
+  - name: mbcam48nc
+    motion: {camera_shift_px: 48, motion_max_px: 100000}
+    reference_samples: 128
 methods:
   - {name: gps_pinhole, method: pinhole}
   - {name: moment, method: moment}
@@ -63,7 +71,7 @@ scenes:
         - {name: moment, method: moment}
         - {name: r2, method: interleaved, interleave: 2}
       baselines:                                   # post-process DoF: quality from E8 (CPU implementation, no time)
-        - {name: dofgs, script: dofgs_gsplat, effects: [dof16, mbcam48]}
+        - {name: dofgs, script: dofgs_gsplat, effects: [dof16, mbcam48, dof16nc, mbcam48nc]}
   - tag: q98m
     model_path: data/synthetic/bicycle_dc_x16
     config:
