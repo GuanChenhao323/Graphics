@@ -1,4 +1,4 @@
-# E0 diagnosis (0414, 2026-10-27 PDT ~02:40–03:20)
+# E0 diagnosis (0414, 2026-10-26 PDT ~19:40–20:20)
 
 `scripts/run_e0_e1.sh e0` reported **FAIL** (`e0_compare.md`): interleaved R=1 at 64 frames was
 1.69 dB (c050 dof16) and 2.41 dB (c000 mbcam48) below `shared_sample.py`. The cause is the

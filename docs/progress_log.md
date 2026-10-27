@@ -4,6 +4,17 @@
 
 ---
 
+## 2026-10-26（PDT 19:30–20:40）— SSH agent：方案 v2 的 E0 / E1 / E2
+
+详见 [`docs/daily/2026-10-26.md`](daily/2026-10-26.md) 第四部分。
+
+- E0：原判据 FAIL（−1.69 / −2.41 dB），原因是 `shared_sample.py` 用 Sobol/分层采样，而 kernel 每帧用 i.i.d. 随机样本。采样方式一致后差 −0.07 / −0.01 dB，实现等价 ✅（`results/e0/e0_diagnosis.md`）。
+- E1：64 帧 R=2/4 在所有效果下 35.7–36.3 dB ✅；4 帧 R=4 比 R=1 高 0.2–2.6 dB，但 R=2 全面 ≥ R=4；帧时间 ❌（R=2 1.7×，R=4 3.6–3.9×）。
+- **性能回退**：patch 0007 让针孔也慢了 65–70%，原因是 splat kernel 寄存器从 51 增加到 152（交错模板被强制内联）；`__noinline__` 无效，需要拆分 kernel。E3/E4 暂缓。
+- E2：7 张低帧数对比图（`results/e2/`）；E1/E3 的 crop 已按全分辨率 PFM 微调。
+
+---
+
 ## 2026-10-26（晚）— 方案 v2 实现合入 main（patch 0007 + T3b + 评估管线），等待 GPU
 
 三个并行分支（dof-kernel / dof-proto / dof-eval）无冲突合入。合并树上全部 CPU 验证通过：7 个 patch 在干净树上 `git am` 成功；clang 语法检查 29/29；`tests/test_camera_effects_parity.py --require-twin` 全部通过（splitmix64 流 C++ 与 Python 逐位一致，样本误差 4e-9，快门置换一致，每个 xy 期望接受候选 1.0007）；`tests/test_interleave_proto.py` 11/11；`tests/test_pipeline_cpu.py`、`tests/test_reference_cpu.py`、`prototype/test_gps_proto.py` 通过。

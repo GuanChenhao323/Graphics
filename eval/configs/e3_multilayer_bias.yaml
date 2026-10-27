@@ -17,7 +17,7 @@
 #   c000 bike_frame    panel x 200-420, y 80-245: bicycle frame + handlebar + seat (z ~ 4.3 in
 #                      front of z_f = 5.21); GPS keeps a solid core with a halo (red outline)
 # c100 has no crop yet (no figure); full-frame metrics only.
-# Refined on 0414 (2026-10-27) against the full-res PFMs: largest connected component of the
+# Refined on 0414 (2026-10-26 PDT) against the full-res PFMs: largest connected component of the
 # 15-px box-filtered |T4 moment f64 - reference| map near each thumbnail box, 1-99 % bbox,
 # snapped to 15 px: white_object -> [945, 840, 1365, 975] (mean error 0.256 vs 0.163 in the
 # thumbnail box), bike_frame -> [585, 270, 1230, 735]. backrest kept: the auto box locks onto the
