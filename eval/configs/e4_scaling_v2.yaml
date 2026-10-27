@@ -1,3 +1,5 @@
+# Patch 0010 / daily 10-27 Sec. 22: unclamped (coc_max_px = motion_max_px = 0, as the reference); the clamped
+# runs are kept in results/clamped_0009/.
 # E4 (docs/plan_v2_interleaved.md Sec. 5): frame time vs scene size with plan-v2 DoF / motion
 # blur. Mirrors scaling_mb_*.yaml (8 cameras, 32 frames, 2x2 SS) with occlusion culling off
 # (plan v2: off by default) and one config for all scenes (scenes:). GPS only:
@@ -29,9 +31,9 @@ reference: {samples: 1}
 effects:
   - {name: pinhole}
   - name: dof16
-    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 0}
   - name: mbcam48
-    motion: {camera_shift_px: 48}
+    motion: {camera_shift_px: 48, motion_max_px: 0}
 methods:
   - {name: r2, method: interleaved, interleave: 2}
   - {name: r4, method: interleaved, interleave: 4}

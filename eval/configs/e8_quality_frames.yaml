@@ -1,3 +1,5 @@
+# Patch 0010 / daily 10-27 Sec. 22: unclamped (coc_max_px = motion_max_px = 0, as the reference); the clamped
+# runs are kept in results/clamped_0009/.
 # E8 quality vs frames (daily 2026-10-27 Sec. 11, item 13): the GPS rows of the E8 quality part at
 # 256 and 1024 frames, so the bias/variance trade-off is visible. The 64-frame points and every
 # deterministic baseline (DOF-GS-style, post-process DoF, 3DGS pinhole, accumulation buffer) come
@@ -20,9 +22,9 @@ reference_from: [runs/e8_baselines_quality]
 effects:
   - {name: pinhole}
   - name: dof16
-    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 0}
   - name: mbcam48
-    motion: {camera_shift_px: 48}
+    motion: {camera_shift_px: 48, motion_max_px: 0}
     reference_samples: 128
 crops:
   - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}

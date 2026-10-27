@@ -1,3 +1,5 @@
+# Patch 0010 / daily 10-27 Sec. 22: unclamped (coc_max_px = motion_max_px = 0, as the reference); the clamped
+# runs are kept in results/clamped_0009/.
 # E8 (docs/plan_v2_interleaved.md Sec. 5.1): the full baseline set = the report's main table.
 # Rows (method labels in metrics.csv; eval/plots.py e8_table maps them to the table rows):
 #   gs_pinhole   3DGS pinhole (gsplat)            quality: the pinhole reference image of the same
@@ -47,9 +49,9 @@ reference: {samples: 1}                            # speed scenes render no refe
 effects:
   - {name: pinhole}
   - name: dof16
-    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 0}
   - name: mbcam48
-    motion: {camera_shift_px: 48}
+    motion: {camera_shift_px: 48, motion_max_px: 0}
     reference_samples: 128
 methods:
   - {name: gps_pinhole, method: pinhole}           # GPS pinhole on the blurred effects' cameras
@@ -85,9 +87,9 @@ scenes:
       effects:                                     # = t4_dof_bicycle pinhole/dof16, mb_ablation mbcam48
         - {name: pinhole}
         - name: dof16
-          dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+          dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 0}
         - name: mbcam48
-          motion: {camera_shift_px: 48}
+          motion: {camera_shift_px: 48, motion_max_px: 0}
           reference_samples: 128
       crops:                                       # = e3_multilayer_bias.yaml (derivation there)
         - {name: backrest, camera: 50, rect: [390, 900, 1620, 1260]}
