@@ -18,15 +18,20 @@ sys.path.insert(0, os.path.join(ROOT, "reference"))
 from cameras import PinholeCamera, lens_camera  # noqa: E402
 from gps_proto import LensCamera, Splat, render_frames  # noqa: E402
 from interleave import (  # noqa: E402
+    SAMPLERS,
     SplitMix64,
     clamp_R,
     class_of,
+    ld_shift,
     make_samples,
     make_samples_batch,
+    run_offsets,
     shifted_mean,
 )
 
 SEEDS = [0, 1, 7, 12345, 2 ** 31 + 5, 2 ** 32 - 1, 2 ** 40 + 3]
+FRAME_INDICES = [0, 1, 2, 5, 63, 1000, 2 ** 31 + 1, 2 ** 32 - 1]
+OFFSETS = [(0.0, 0.0, 0.0), run_offsets(1), run_offsets(4099)]
 
 
 def _inverse_concentric(x, y):
@@ -57,46 +62,119 @@ def test_known_answer_vectors():
     assert SplitMix64(2 ** 32 + 7).state == 7               # frame_seed is truncated to 32 bits
     u = SplitMix64(0).uniform()
     assert u == (0xE220A8397B1DCDAF >> 11) * 2.0 ** -53
-    l0, t0 = make_samples(4, 0.3, 5)
-    l1, t1 = make_samples(4, 0.3, 2 ** 32 + 5)
-    assert np.array_equal(l0, l1) and np.array_equal(t0, t1)
+    for smp in SAMPLERS:
+        l0, t0 = make_samples(4, 0.3, 5, 3, run_offsets(9), smp)
+        l1, t1 = make_samples(4, 0.3, 2 ** 32 + 5, 3, run_offsets(9), smp)
+        assert np.array_equal(l0, l1) and np.array_equal(t0, t1)
+    # patch 0007 output (float32 bit patterns), which sampler="random" must reproduce for ever
+    lens, t = make_samples(2, 0.37, 5, frame_index=11, run_offsets=(0.5, 0.25, 0.75), sampler="random")
+    assert [hex(v) for v in lens.ravel().view(np.uint32)] == [
+        '0x3aeddfc4', '0x3e64d17f', '0x3e8890e5', '0x3e710dff', '0x3e8fc8ea', '0x3b95a426', '0xbe96b3d4', '0x3d005ff6']
+    assert [hex(v) for v in t.view(np.uint32)] == ['0x3de6a4ac', '0x3f37f3b9', '0x3e917f76', '0x3f5cf928']
+    # run offsets = first three uniform() of the job seed's stream
+    rng = SplitMix64(4099)
+    assert run_offsets(4099) == (rng.uniform(), rng.uniform(), rng.uniform())
+
+
+def test_ld_shift_is_r2_and_golden_ratio():
+    off = run_offsets(3)
+    for f in FRAME_INDICES:
+        sx, sy, o = ld_shift(f, off)
+        assert sx == (f * 0.7548776662466927 + off[0]) % 1.0
+        assert sy == (f * 0.5698402909980532 + off[1]) % 1.0
+        assert o == (f * 0.6180339887498949 + off[2]) % 1.0
+        assert 0.0 <= sx < 1.0 and 0.0 <= sy < 1.0 and 0.0 <= o < 1.0
+    assert ld_shift(2 ** 32 + 5, off) == ld_shift(5, off)    # f is a uint32
+    # ld shutter strata share one phase: tt = (k + o_f) / n
+    for R in (1, 2, 4):
+        n = R * R
+        _, t = make_samples(R, 1.0, 77, 9, off, "ld")
+        o = ld_shift(9, off)[2]
+        assert np.array_equal(np.sort(t), np.sort(np.array([(k + o) / n for k in range(n)], np.float32)))
+
+
+def test_samplers_share_jitter_stream_and_permutation():
+    """ld / ld_fixed_jitter draw the same frame stream as random: identical shutter permutation."""
+    for R in (2, 4):
+        n = R * R
+        for seed in SEEDS:
+            perm = {}
+            for smp in SAMPLERS:
+                _, t = make_samples(R, 1.0, seed, 17, run_offsets(seed + 1), smp)
+                perm[smp] = np.floor(t.astype(np.float64) * n).astype(int).tolist()
+            assert perm["ld"] == perm["random"] == perm["ld_fixed_jitter"], (R, seed, perm)
+
+
+def test_ld_fixed_jitter_lens_depends_on_frame_index_only():
+    off = run_offsets(21)
+    for R in (1, 2, 4):
+        for f in FRAME_INDICES:
+            a, _ = make_samples(R, 0.2, 123, f, off, "ld_fixed_jitter")
+            b, _ = make_samples(R, 0.2, 98765, f, off, "ld_fixed_jitter")
+            assert np.array_equal(a, b)
+        c, _ = make_samples(R, 0.2, 123, 1, off, "ld")
+        d, _ = make_samples(R, 0.2, 98765, 1, off, "ld")
+        assert R == 1 or not np.array_equal(c, d)          # plain ld: per-frame jitter
+
+
+def test_random_sampler_ignores_frame_index_and_offsets():
+    for R in (1, 2, 4):
+        for seed in SEEDS:
+            ref = make_samples(R, 0.3, seed, sampler="random")
+            for f, off in zip(FRAME_INDICES, OFFSETS * 3):
+                got = make_samples(R, 0.3, seed, f, off, "random")
+                assert np.array_equal(got[0], ref[0]) and np.array_equal(got[1], ref[1])
+
+
+def test_unknown_sampler_rejected():
+    try:
+        make_samples(2, 0.1, 1, sampler="sobol")
+    except ValueError:
+        return
+    raise AssertionError("unknown sampler accepted")
 
 
 def test_R_clamp_and_dtypes():
     assert [clamp_R(r) for r in (-1, 0, 1, 2, 3, 4, 5, 16)] == [1, 1, 1, 2, 2, 4, 4, 4]
-    lens, t = make_samples(3, 1.0, 9)
-    assert lens.shape == (4, 2) and t.shape == (4,)
-    assert lens.dtype == np.float32 and t.dtype == np.float32
-    lens0, t0 = make_samples(4, 0.0, 9)                    # aperture 0 still draws the full sequence
-    assert np.all(lens0 == 0) and np.array_equal(t0, make_samples(4, 1.0, 9)[1])
+    for smp in SAMPLERS:
+        lens, t = make_samples(3, 1.0, 9, sampler=smp)
+        assert lens.shape == (4, 2) and t.shape == (4,)
+        assert lens.dtype == np.float32 and t.dtype == np.float32
+        lens0, t0 = make_samples(4, 0.0, 9, 4, OFFSETS[1], smp)   # aperture 0 still draws the full sequence
+        assert np.all(lens0 == 0) and np.array_equal(t0, make_samples(4, 1.0, 9, 4, OFFSETS[1], smp)[1])
 
 
 def test_lens_stratified_one_per_cell_inside_disc():
     for R in (1, 2, 4):
-        for seed in SEEDS:
-            A = 0.37
-            lens, _ = make_samples(R, A, seed)
-            assert lens.shape == (R * R, 2)
-            r = np.hypot(lens[:, 0].astype(np.float64), lens[:, 1].astype(np.float64))
-            assert np.all(r <= A * (1 + 1e-6))
-            rng = SplitMix64(seed)                  # the Cranley-Patterson shift = first two uniform()
-            sx, sy = rng.uniform(), rng.uniform()
-            for k in range(R * R):
-                u, v = _inverse_concentric(float(lens[k, 0]) / A, float(lens[k, 1]) / A)
-                fu = ((u - sx) % 1.0) * R
-                fv = ((v - sy) % 1.0) * R
-                # float32 storage: allow a sample within 1e-5 of a cell edge to fall either side
-                ok_i = any(int(math.floor(fu + e)) % R == k % R for e in (-1e-5, 0, 1e-5))
-                ok_j = any(int(math.floor(fv + e)) % R == k // R for e in (-1e-5, 0, 1e-5))
-                assert ok_i and ok_j, (R, seed, k, fu, fv)
+        for k_f, seed in enumerate(SEEDS):
+            for smp in SAMPLERS:
+                A = 0.37
+                f, off = FRAME_INDICES[k_f % len(FRAME_INDICES)], OFFSETS[k_f % len(OFFSETS)]
+                lens, _ = make_samples(R, A, seed, f, off, smp)
+                assert lens.shape == (R * R, 2)
+                r = np.hypot(lens[:, 0].astype(np.float64), lens[:, 1].astype(np.float64))
+                assert np.all(r <= A * (1 + 1e-6))
+                if smp == "random":
+                    rng = SplitMix64(seed)          # the Cranley-Patterson shift = first two uniform()
+                    sx, sy = rng.uniform(), rng.uniform()
+                else:
+                    sx, sy, _ = ld_shift(f, off)    # R2 point of the frame index + run offset
+                for k in range(R * R):
+                    u, v = _inverse_concentric(float(lens[k, 0]) / A, float(lens[k, 1]) / A)
+                    fu = ((u - sx) % 1.0) * R
+                    fv = ((v - sy) % 1.0) * R
+                    # float32 storage: allow a sample within 1e-5 of a cell edge to fall either side
+                    ok_i = any(int(math.floor(fu + e)) % R == k % R for e in (-1e-5, 0, 1e-5))
+                    ok_j = any(int(math.floor(fv + e)) % R == k // R for e in (-1e-5, 0, 1e-5))
+                    assert ok_i and ok_j, (R, seed, smp, k, fu, fv)
 
 
 def test_shutter_one_per_interval_and_permuted():
     perms = set()
     for R in (1, 2, 4):
         n = R * R
-        for seed in SEEDS + list(range(100, 140)):
-            _, t = make_samples(R, 1.0, seed)
+        for k, seed in enumerate(SEEDS + list(range(100, 140))):
+            _, t = make_samples(R, 1.0, seed, k, OFFSETS[k % 3], SAMPLERS[k % 3])
             assert t.shape == (n,)
             t = t.astype(np.float64)
             assert np.all((t >= 0) & (t <= 1))
@@ -108,24 +186,32 @@ def test_shutter_one_per_interval_and_permuted():
 
 
 def test_lens_and_shutter_uncorrelated_marginally_uniform():
-    lens, t = make_samples_batch(4, 1.0, np.arange(4000, dtype=np.uint64))
-    lens, t = lens.astype(np.float64), t.astype(np.float64)
-    r2 = (lens ** 2).sum(-1)
-    for s in (0, 5, 15):                            # every class is uniform on the disc
-        assert abs(r2[:, s].mean() - 0.5) < 0.02
-        assert abs(lens[:, s, 0].mean()) < 0.03 and abs(lens[:, s, 1].mean()) < 0.03
-        assert abs(t[:, s].mean() - 0.5) < 0.02
-    c = np.corrcoef(lens[..., 0].ravel(), t.ravel())[0, 1]
-    assert abs(c) < 0.03, c
+    for smp in SAMPLERS:
+        lens, t = make_samples_batch(4, 1.0, np.arange(4000, dtype=np.uint64), run_offsets=OFFSETS[1], sampler=smp)
+        lens, t = lens.astype(np.float64), t.astype(np.float64)
+        r2 = (lens ** 2).sum(-1)
+        for s in (0, 5, 15):                        # every class is uniform on the disc
+            assert abs(r2[:, s].mean() - 0.5) < 0.02, smp
+            assert abs(lens[:, s, 0].mean()) < 0.03 and abs(lens[:, s, 1].mean()) < 0.03, smp
+            assert abs(t[:, s].mean() - 0.5) < 0.02, smp
+        c = np.corrcoef(lens[..., 0].ravel(), t.ravel())[0, 1]
+        assert abs(c) < 0.03, (smp, c)
 
 
 def test_scalar_and_batch_bit_identical():
     seeds = np.array(SEEDS, dtype=np.uint64)
-    for R in (1, 2, 3, 4):
-        L, T = make_samples_batch(R, 0.05, seeds)
-        for f, sd in enumerate(SEEDS):
-            l1, t1 = make_samples(R, 0.05, sd)
-            assert np.array_equal(l1, L[f]) and np.array_equal(t1, T[f])
+    for smp in SAMPLERS:
+        for off in OFFSETS:
+            for R in (1, 2, 3, 4):
+                L, T = make_samples_batch(R, 0.05, seeds, run_offsets=off, sampler=smp)  # frame indices 0..F-1
+                for f, sd in enumerate(SEEDS):
+                    l1, t1 = make_samples(R, 0.05, sd, f, off, smp)
+                    assert np.array_equal(l1, L[f]) and np.array_equal(t1, T[f]), (smp, R, f)
+                fi = FRAME_INDICES[:len(SEEDS)]
+                L, T = make_samples_batch(R, 0.05, seeds, frame_indices=fi, run_offsets=off, sampler=smp)
+                for k, sd in enumerate(SEEDS):
+                    l1, t1 = make_samples(R, 0.05, sd, fi[k], off, smp)
+                    assert np.array_equal(l1, L[k]) and np.array_equal(t1, T[k]), (smp, R, fi[k])
 
 
 def test_class_of():
@@ -202,14 +288,18 @@ def test_interleaved_classes_see_their_own_lens_sample():
     sp = [Splat(mean=np.array([40.2, 40.7]), cov=np.eye(2) * 0.36, alpha=1.0, depth=0.4,
                 color=np.array([0.0, 0.0, 0.0]))]
     R = 2
-    _, hit = render_frames(sp, 80, 80, 40, mode="interleaved", R=R, cam=cam, seed=2, frame_seed0=77)
-    for f in range(40):
-        lens, _ = ms(R, cam.aperture, 77 + f)
-        mus = shifted_mean(sp[0].mean[None], 0.4, 1.0, cam.f_px, lens)
-        ys, xs = np.nonzero(hit[f])
-        for x, y in zip(xs, ys):
-            s = class_of(int(x), int(y), R)
-            assert np.hypot(x + 0.5 - mus[s, 0], y + 0.5 - mus[s, 1]) < 3.5, (f, x, y, s)
+    off = run_offsets(5)
+    for smp in SAMPLERS:
+        # gps_proto defaults to sampler="random" (patch 0007), so that results/multilayer stays valid
+        kw = {} if smp == "random" else dict(sampler=smp, run_offsets=off)
+        _, hit = render_frames(sp, 80, 80, 40, mode="interleaved", R=R, cam=cam, seed=2, frame_seed0=77, **kw)
+        for f in range(40):
+            lens, _ = ms(R, cam.aperture, 77 + f, f, off, smp)
+            mus = shifted_mean(sp[0].mean[None], 0.4, 1.0, cam.f_px, lens)
+            ys, xs = np.nonzero(hit[f])
+            for x, y in zip(xs, ys):
+                s = class_of(int(x), int(y), R)
+                assert np.hypot(x + 0.5 - mus[s, 0], y + 0.5 - mus[s, 1]) < 3.5, (smp, f, x, y, s)
 
 
 if __name__ == "__main__":

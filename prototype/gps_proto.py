@@ -312,13 +312,16 @@ def _uniform_disc(rng, n):
 
 def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, cam=None,
                         seed=0, frame_seed0=0, background=(1.0, 1.0, 1.0), chunk=256,
-                        corrected=True, exact_li2=True, poisson="exact"):
+                        corrected=True, exact_li2=True, poisson="exact",
+                        sampler="random", run_offsets=(0.0, 0.0, 0.0)):
     """Render n_frames independent GPS frames; yields (rgb (F,H,W,3) float32, hit (F,H,W) bool).
 
     Each frame is resolved from a 64-bit (depth | colour) buffer with atomicMin semantics.
     ``seed`` seeds the numpy generator used for point counts / offsets (and for the per-point
     lens samples); frame f of the sequence uses interleave.make_samples(R, aperture,
-    frame_seed0 + f) for its lens samples.
+    frame_seed0 + f, frame_index=f, run_offsets=run_offsets, sampler=sampler) for its lens
+    samples. ``sampler`` defaults to "random" (patch 0007), so that results/multilayer and the
+    other prototype experiments stay reproducible; "ld" is the patch-0008 GPS default.
     """
     from dof_footprint import blur_footprint
     from interleave import clamp_R, class_of, make_samples_batch, shifted_mean
@@ -353,7 +356,9 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
         if mode == "interleaved":
             n = R * R
             seeds = np.arange(frame_seed0 + done, frame_seed0 + done + F, dtype=np.uint64)
-            lens, _ = make_samples_batch(R, cam.aperture, seeds)        # (F, n, 2)
+            lens, _ = make_samples_batch(R, cam.aperture, seeds,        # (F, n, 2)
+                                         frame_indices=np.arange(done, done + F), run_offsets=run_offsets,
+                                         sampler=sampler)
         all_idx, all_key = [], []
         for sp, g, lam, (c0, c1, c2), key in prep:
             fr, xx, yy = sample_offsets(rng, g.alpha, lam, F, corrected, exact_li2, poisson)
