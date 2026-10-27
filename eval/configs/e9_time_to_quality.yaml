@@ -1,0 +1,72 @@
+# E9 (daily 2026-10-27 Sec. 18, item 16): time-to-quality curves at 6.1 M (bicycle) and 98.1 M Gaussians
+# (bicycle_dc_x16). Quality and timing are measured on the same scene and the same 3 cameras:
+#   q6m / q98m  quality: GPS methods at 1-1024 frames, DOF-GS-style and post-process baselines, references
+#               (q6m reuses the E8 quality references; q98m renders its own, ~8 s per image)
+#   t6m / t98m  timing (E8 protocol: 8 warm-up + 32 timed frames, CUDA events): GPS per-frame ms of every
+#               method, gsplat 3DGS pinhole / accumulation N=16 / DOF-GS-style per image
+# The accumulation buffer's quality at N = 1/4/16/64 comes from separately seeded renders (not the
+# reference's own samples, see results/e8/accum_lowN.md): reference/render_reference.py --seed 1001/1002.
+# Plot: eval/tools/time_to_quality.py -> results/paper_figs/time_to_quality_{6M,98M}.png
+#   python eval/run_eval.py eval/configs/e9_time_to_quality.yaml --out runs        # -> runs/e9_time_to_quality_<tag>
+name: e9_time_to_quality
+scene: {model_path: data/models/bicycle, width: 1920}
+cameras: [0, 50, 100]
+resources: {gps_gb: 10, gsplat_gb: 10}
+timing_rows: true
+gps:
+  samples_per_pixel: 1
+  supersampling_factor: 2
+  frames: [32]
+  warmup_frames: 8
+  occlusion_culling: false
+  hierarchical_culling: true
+  save_png: false
+reference: {samples: 1}
+effects:
+  - {name: pinhole}
+  - name: dof16
+    dof: {focus: auto, coc_px: 16, at_depth_factor: 3.0, coc_max_px: 64}
+  - name: mbcam48
+    motion: {camera_shift_px: 48}
+    reference_samples: 128
+methods:
+  - {name: gps_pinhole, method: pinhole}
+  - {name: moment, method: moment}
+  - {name: r2, method: interleaved, interleave: 2}
+gsplat_time:
+  rows:
+    - {name: gs_pinhole, mode: pinhole}
+    - {name: accum16, mode: accum, samples: 16}
+    - {name: dofgs, mode: dofgs}
+variants:
+  - {name: ours}
+scenes:
+  - {tag: t6m, model_path: data/models/bicycle}
+  - {tag: t98m, model_path: data/synthetic/bicycle_dc_x16, resources: {gps_gb: 55, gsplat_gb: 55}}
+  - tag: q6m
+    model_path: data/models/bicycle
+    config: &quality
+      resources: {gps_gb: 10, ref_gb: 8}
+      timing_rows: false
+      gsplat_time: null
+      gps:
+        samples_per_pixel: 1
+        supersampling_factor: 2
+        frames: [1, 4, 16, 64, 256, 1024]
+        warmup_frames: 4
+        occlusion_culling: false
+        hierarchical_culling: true
+        save_png: false
+      reference: {samples: 256, checkpoints: [64, 256]}
+      reference_from: [runs/e8_baselines_quality]
+      methods:
+        - {name: moment, method: moment}
+        - {name: r2, method: interleaved, interleave: 2}
+      baselines:                                   # post-process DoF: quality from E8 (CPU implementation, no time)
+        - {name: dofgs, script: dofgs_gsplat, effects: [dof16, mbcam48]}
+  - tag: q98m
+    model_path: data/synthetic/bicycle_dc_x16
+    config:
+      <<: *quality
+      resources: {gps_gb: 55, ref_gb: 40}
+      reference_from: []
