@@ -4,6 +4,16 @@
 
 ---
 
+## 2026-10-28（SSH agent）— 不截断重跑完成（patch 0010）
+
+详见 [`docs/daily/2026-10-28.md`](daily/2026-10-28.md) 和 [`docs/experiments_record.md`](experiments_record.md) §4b（当前主结果）。
+
+- 主图红斑消失（c050 dof16：64 / 1024 帧 34.70 / 40.85 dB）。E3 结论不变，backrest 裁剪区 35.42 → 36.63。E8 主表 R=2 为 36.29 / 36.45 dB。
+- 速度随 CoC 增长：真实场景（CoC p95 约 20–25 px）R=2 为 1.19–1.34 倍；平铺大场景（CoC p95 200–400 px）为 1.35–1.51 倍；DOF-GS 式 2.2 → 22 倍。CoC 统计在 `results/e4/coc_stats.md`。
+- 带截断的旧结果在 `results/clamped_0009/`。实验部分全部完成。
+
+---
+
 ## 2026-10-27 — patch 0010 合入 main（FMA 确定性 + 默认不截断），等 GPU 验证与不截断重跑
 
 - 交错溅射的全部算术（q0、q_s、μ_s、快门插值、tile 边界、Mahalanobis 权重、深度量化、抽样的 Box–Muller）改为显式 `__fmaf_rn/__fmul_rn/__fadd_rn`，压缩开/关两条路径调用同一套 helper；针孔/moment kernel 不动。主机仿真 4000 warp 0 不匹配；主机测试改用 `-ffp-contract=off`。
