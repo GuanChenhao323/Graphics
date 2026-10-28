@@ -521,6 +521,21 @@ patch 0010 把默认值改成不截断（`coc_max_px = motion_max_px = 0`），�
 - `fullframe_c050_dof16.jpg` 左下角的红斑**已经消失**。ours 64 / 1024 帧为 34.70 / 40.85 dB（带截断时 34.44 / 39.92）；v1 为 23.62，DOF-GS 为 24.88，后处理景深为 27.62。
 - 主图图注不再需要解释红斑。截断造成的偏差放进补充材料：`spot_check_c050_dof16.png`、`results/clamped_0009/fullframe_c050_dof16.jpg`、`time_to_quality_*_clamped.png`。
 
+
+### DEMO：10 个并排对比样例（patch 0010，`results/demo/`，2026-10-28）
+- 配置 `eval/configs/demo_samples.yaml`：bicycle（相机 0/60/120/170）和 truck（0/80/160/230），每个视角 5 种效果：中景 / 近处 / 远处对焦，相机运动 48 px，物体运动 32 px。
+- 每个组合渲染 5 种：3DGS 针孔、GPS 针孔（256 帧）、DOF-GS 式、ours R=2（256 帧）、参考图（累积缓冲 256 / 128 个样本）。
+- 结果：40 个组合中，景深和相机运动的 32 个都是 ours 最高（bicycle 40.1–44.2 dB，truck 37.7–43.8 dB；DOF-GS 式 17.9–33.2 dB）。
+  - 物体运动的自动运动框在多数视角里几乎是空的，3DGS 针孔就已经 41–100 dB，这时无噪声的基线比我们 256 帧（噪声底约 40 dB）高。所以只选了运动明显的 bicycle c170。
+- 选出的 10 个样例和 PSNR 见 `results/demo/README.md`；每个样例一张对比图（带放大区域）、全分辨率单图，以及总图集 `gallery.jpg`。
+- 工具：`eval/tools/demo_sheet.py`（对比图、图集、`--teaser`）。
+
+### 论文示意图（`eval/tools/paper_diagrams.py`，2026-10-28）
+- `results/paper_figs/fig_teaser.jpg`（Fig. 1）：bicycle c000 的针孔、近焦、远焦、相机运动；远焦前景放大对比 DOF-GS 式（全图 17.8 dB，车架成了不透明白条）、ours（41.6 dB）和参考。
+- `fig_bias_1d.png`（Fig. 3a）：一维示意，4 层 α=0.6 重合的前景，CoC 半径 14 px。先模糊再合成在边缘处不透明度为 0.54，参考是 0.40；ours 用同一个镜头样本、取 256 次平均，与参考重合。
+- `fig_method_overview.png`（Fig. 3b）：(a) 光圈上的 4 个分层样本；(b) 子像素分类；(c) 一个点样本在各类的候选像素和接受规则；(d) 帧间按 R2 序列平移样本。
+- `fig_scaling_ms.png`（Fig. 6）：各方法单帧时间对高斯数（双对数坐标），标出每个场景的 CoC p95 和 ours 相对 GPS 针孔的倍数（E8-S 不截断数据）。
+
 ---
 
 ## 5. 性能工程（补充材料或实现细节一节）
@@ -577,6 +592,11 @@ patch 0010 把默认值改成不截断（`coc_max_px = motion_max_px = 0`），�
 | 红斑核对（补充材料） | `results/paper_figs/spot_check_c050_dof16.png` | 主图左下角的误差来自 CoC 截断 |
 | 截断偏差（补充材料） | `results/clamped_0009/`、`results/paper_figs/spot_check_c050_dof16.png`、`time_to_quality_*_clamped.png` | 带截断的旧结果和红斑核对 |
 | CoC 统计 | `results/e4/coc_stats.md`、`results/e8/coc_stats_quality.md` | 每个场景的 z_f 和 CoC 分位数 |
+| **Fig. 1 teaser** | `results/paper_figs/fig_teaser.jpg` | 针孔 / 近焦 / 远焦 / 运动模糊，以及 DOF-GS 对 ours 对参考的放大 |
+| **偏差原理（Fig. 3a）** | `results/paper_figs/fig_bias_1d.png` | 一维示意：先模糊再合成偏不透明 |
+| **方法示意（Fig. 3b）** | `results/paper_figs/fig_method_overview.png` | 镜头样本、子像素分类、候选和接受规则、帧间平移 |
+| **规模（Fig. 6）** | `results/paper_figs/fig_scaling_ms.png` | 单帧时间对高斯数，标 CoC p95 |
+| **demo 图集（补充材料 S8）** | `results/demo/gallery.jpg`、`results/demo/sheet_*.jpg`、`results/demo/full/` | 10 个样例：3DGS / GPS / DOF-GS / ours / 参考 |
 | **主图（景深）** | `results/paper_figs/fullframe_c050_dof16.jpg`（nc，没有红斑） | 参考、ours 64/1024 帧、v1、DOF-GS 式、后处理景深，下排是带符号的亮度误差图，标有裁剪框 |
 | **主图（运动模糊）** | `results/paper_figs/fullframe_c000_mbcam48.jpg` | 同上（不含后处理景深） |
 | 补充：其他相机 | `results/paper_figs/fullframe_c{000,100}_dof16.jpg`、`fullframe_c{050,100}_mbcam48.jpg`、`fullframe_*_pinhole.jpg` | 同上；针孔图只是 GPS 自身误差的参照 |
