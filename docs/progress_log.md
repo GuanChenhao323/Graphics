@@ -4,6 +4,15 @@
 
 ---
 
+## 2026-12-04 — 实验设计第二轮精简（方案修订）
+
+- [实验设计](experiment_supplement_plan.md) 与 [PDF](experiment_supplement_plan.pdf) 仅保留三张表：原始方法主表、采样组织及单项联合扩展、GPU 执行一致性与资源。
+- 主表只比较 3DGS、GPS、DOF-GS、DoF-Gaussian、Ours；项目内变体移出主表。联合效果只保留 Ours 完整方法的一项扩展。
+- 删除全部耗时表与耗时列，PDF 仅保留效率文字；原始数据、接入前提与精简范围见 [GitHub 修改与实验记录](experiment_plan_revision_record.md)。
+- 本次未运行新的 GPU 实验；新增 baseline 与消融均待测。交付前复核已有数值和 PDF 分页 / 排版。
+
+---
+
 ## 2026-10-28（SSH agent）— 不截断重跑完成（patch 0010）
 
 详见 [`docs/daily/2026-10-28.md`](daily/2026-10-28.md) 和 [`docs/experiments_record.md`](experiments_record.md) §4b（当前主结果）。
