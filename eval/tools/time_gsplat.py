@@ -1,50 +1,10 @@
-"""Per-frame GPU timing of the gsplat-based E8 rows, with the same protocol as gps_headless.
+"""[Evaluation tool] GPU frame timing of the gsplat rows (3DGS pinhole, accumulation buffer).
 
-    python eval/tools/time_gsplat.py --jobs runs/e8_baselines_x4/jobs_gsplat_time.json \
-        --model-path data/synthetic/bicycle_dc_x4 --width 1920 --out-dir runs/e8_baselines_x4/gsplat_time
-
-Every job is a reference-style job (camera, dof / motion) plus a ``timer`` block written by
-eval/make_jobs.py from the config's ``gsplat_time:`` section:
-
-    "timer": {"mode": "pinhole" | "accum" | "dofgs", "samples": 64, "frames": 32,
-              "warmup_frames": 8, "supersampling_factor": 2, "batch": 1, "sampler": "sobol"}
-
-What one timed "frame" is (docs/headless_jobs.md, "E8 timing protocol"):
-
-  gps_headless   one gps.render() call: 1 sample per pixel (stochastic splatting) at the
-                 internal resolution ss*W x ss*H, temporal accumulation and the ss x ss resolve
-                 to W x H. For interleaved R it is still one render (R^2 lens/shutter classes
-                 inside it); the converged image needs many frames.
-  pinhole        one gsplat rasterization of the pinhole view at ss*W x ss*H (K scaled by ss),
-                 SH evaluation included, + ss x ss box downsample to W x H. Converged at once
-                 (no blur).
-  accum N        N gsplat rasterizations at ss*W x ss*H (N lens / shutter samples, the
-                 reference's camera family: reference/render_reference.py job_samples, Sobol)
-                 summed on the GPU, / N, downsampled: one complete accumulation-buffer image
-                 per frame. Pinhole jobs have one sample (N renders of the same view are
-                 pointless): renders_per_frame = 1. ``batch`` > 1 renders that many views per
-                 rasterization call (more memory); object motion always renders one view per call.
-  dofgs          the per-frame, view-dependent blur parameters (blur_model.blurred_gaussians:
-                 CoC dilation, shutter segment, opacity scaling) + one rasterization with the
-                 enlarged covariances at ss*W x ss*H + downsample. Deterministic, converged at once.
-
-All rows: scene tensors resident on the GPU before timing (upload not timed, as in GPS),
-``warmup_frames`` untimed frames, then ``frames`` timed frames, each bracketed by
-torch.cuda.Event pairs on the current stream (GPU ms, like GPS's cudaEventRecord around
-gps.render) and a host perf_counter after synchronize (wall ms). Reported: per-frame lists,
-medians, ``peak_mem_mb`` = torch.cuda.max_memory_allocated() over warm-up + timed frames
-(reset per job; includes the resident scene), ``peak_reserved_mb``, and ``device_used_mb`` =
-total - free from cudaMemGetInfo at the end of the job (what GPS reports as gpu_mem_used_mb).
-
-Out of memory (torch.cuda.OutOfMemoryError or a CUDA "out of memory" RuntimeError, at
-scene upload or in any frame) is recorded as status "OOM" in the job's JSON (no times) and
-the run continues with the next job; any other exception is status "error" with the message.
-
-``--backend fake`` replaces gsplat and the CUDA events with a deterministic CPU stand-in
-(ms proportional to renders x Gaussians, simulated OOM above --fake-oom-gaussians x renders
-per call): only for tests/test_pipeline_cpu.py; it runs the same job loop, warm-up, OOM
-handling and report writer.
+Usage:
+    python eval/tools/time_gsplat.py --jobs runs/<run>/jobs_gsplat_time.json \
+        --model-path data/synthetic/bicycle_dc_x4 --width 1920 --out-dir runs/<run>/gsplat_time
 """
+
 from __future__ import annotations
 
 import argparse
@@ -57,10 +17,9 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
-sys.path.insert(0, os.path.join(ROOT, "eval", "baselines"))
-from cameras import PinholeCamera, interpolate_c2w, lens_camera, load_cameras_json, with_pose  # noqa: E402
+from cameras import PinholeCamera, interpolate_c2w, lens_camera, load_cameras_json, with_pose
 
-MODES = ("pinhole", "accum", "dofgs")
+MODES = ("pinhole", "accum")
 TIMER_DEFAULTS = {"mode": "pinhole", "samples": 1, "frames": 32, "warmup_frames": 8,
                   "supersampling_factor": 2, "batch": 1, "sampler": "sobol"}
 
@@ -83,10 +42,7 @@ def ss_camera(cam, ss):
 
 
 def frame_plan(job, cams, width, timer):
-    """Backend-independent description of one frame of a timing job.
-
-    Returns {mode, views: [(w2c, K)] at ss resolution, obj_t: [shutter t per view] or None,
-    W, H, Ws, Hs, ss, cam (output camera), cam_ss}."""
+    """Backend-independent description of one frame of a timing job."""
     from render_reference import job_camera, job_effects, job_samples, open_c2w
     t = dict(TIMER_DEFAULTS, **timer)
     if t["mode"] not in MODES:
@@ -114,23 +70,18 @@ def frame_plan(job, cams, width, timer):
     return plan
 
 
-# ------------------------------------------------------------------------------------------
-# backends
-
 class GsplatTimer:
     """gsplat + torch.cuda.Event timing."""
 
-    def __init__(self, scene, device="cuda", need_cov=False):
+    def __init__(self, scene, device="cuda"):
         import torch
-        from gsplat import rasterization  # noqa: F401
-        from blur_model import covariances
+        from gsplat import rasterization
         self.torch = torch
         self.dev = device
         self.scene = scene
         T = self.T
         self.means, self.quats, self.scales = T(scene.means), T(scene.quats), T(scene.scales)
         self.opac, self.sh = T(scene.opacities), T(scene.sh)
-        self.cov3 = covariances(self.quats, self.scales, xp=torch) if need_cov else None
         torch.cuda.synchronize()
 
     def T(self, x):
@@ -164,28 +115,6 @@ class GsplatTimer:
         """A zero-argument callable rendering one frame (GPU work only, no sync)."""
         torch = self.torch
         Ws, Hs = plan["Ws"], plan["Hs"]
-        if plan["mode"] == "dofgs":
-            from blur_model import blurred_gaussians, job_motion, motion_displacement
-            from render_reference import job_effects
-            has_dof, has_cam_mb, has_obj_mb = job_effects(job)
-            cs = plan["cam_ss"]
-            dof = None
-            if has_dof:
-                dof = dict(job["dof"])
-                if dof.get("coc_max_px"):
-                    dof["coc_max_px"] = float(dof["coc_max_px"]) * plan["ss"]   # clamp in ss pixels
-            mot = None
-            if has_cam_mb or has_obj_mb:
-                M, sel, oo, oc = job_motion(job, cams, plan["cam"], self.scene.means)
-                mot = tuple(self.T(x) if x is not None else None for x in (M, sel, oo, oc))
-            w2c = self.T(cs.w2c)
-            K = self.T(cs.K)
-
-            def frame():
-                d, xc = (motion_displacement(self.means, *mot) if mot else (None, self.means))
-                mu, cov, op, _ = blurred_gaussians(xc, self.cov3, self.opac, w2c, float(cs.fy), dof, d, xp=torch)
-                return self._down(self._raster(mu, op, w2c[None], K[None], Ws, Hs, covars=cov)[0], plan)
-            return frame
         views = plan["views"]
         vm = self.T(np.stack([v[0] for v in views]))
         Ks = self.T(np.stack([v[1] for v in views]))
@@ -226,7 +155,7 @@ class GsplatTimer:
 class FakeTimer:
     """CPU stand-in with the GsplatTimer interface (tests only)."""
 
-    def __init__(self, scene, oom_gaussians=None, need_cov=False):
+    def __init__(self, scene, oom_gaussians=None):
         self.n = len(scene)
         self.scene = scene
         self.oom = oom_gaussians
@@ -245,15 +174,7 @@ class FakeTimer:
 
     def prepare(self, job, cams, plan):
         per_call = 1 if plan["mode"] != "accum" else (1 if plan["obj_t"] is not None else int(plan["timer"]["batch"]))
-        mult = {"pinhole": 1.0, "accum": 1.0, "dofgs": 1.5}[plan["mode"]]
-        if plan["mode"] == "dofgs":   # run the real blur math on the CPU once (shape / NaN check)
-            from blur_model import blurred_gaussians, covariances
-            cov = covariances(self.scene.quats.astype(np.float64), self.scene.scales.astype(np.float64))
-            dof = job.get("dof")
-            _, _, op, _ = blurred_gaussians(self.scene.means.astype(np.float64), cov,
-                                            self.scene.opacities.astype(np.float64), plan["cam_ss"].w2c,
-                                            float(plan["cam_ss"].fy), dof, None)
-            assert np.all(np.isfinite(op)) and np.all(op <= self.scene.opacities + 1e-6)
+        mult = 1.0
 
         def frame():
             if self.oom is not None and self.n * per_call * mult > self.oom:
@@ -266,8 +187,6 @@ class FakeTimer:
         ms = frame()
         return float(ms), float(ms) + 0.1
 
-
-# ------------------------------------------------------------------------------------------
 
 def time_job(timer, job, cams, width):
     """Run one timing job; returns its report dict (status ok / OOM / error)."""
@@ -292,7 +211,7 @@ def time_job(timer, job, cams, width):
         rep.update({"status": "ok", "gpu_ms": gpu, "wall_ms": wall, "gpu_ms_median": float(np.median(gpu)),
                     "wall_ms_median": float(np.median(wall))})
         rep.update(timer.memory())
-    except Exception as exc:  # noqa: BLE001 - every failure is recorded, the run goes on
+    except Exception as exc:
         if not is_oom(exc):
             import traceback
             traceback.print_exc()
@@ -300,7 +219,7 @@ def time_job(timer, job, cams, width):
                     "gpu_ms_median": None})
         try:
             rep.update(timer.memory())
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     finally:
         frame = None
@@ -328,12 +247,11 @@ def main(argv=None):
     scene = load_3dgs_ply(a.model_path)
     n = len(scene)
     print(f"{n} Gaussians, {len(jobs)} timing jobs, backend {a.backend}")
-    need_cov = any((j.get("timer") or {}).get("mode") == "dofgs" for j in jobs)
     timer, load_err = None, None
     try:
-        timer = (FakeTimer(scene, a.fake_oom_gaussians, need_cov) if a.backend == "fake"
-                 else GsplatTimer(scene, need_cov=need_cov))
-    except Exception as exc:  # noqa: BLE001
+        timer = (FakeTimer(scene, a.fake_oom_gaussians) if a.backend == "fake"
+                 else GsplatTimer(scene))
+    except Exception as exc:
         if not is_oom(exc):
             raise
         load_err = f"{type(exc).__name__} at scene upload: {exc}"[:500]

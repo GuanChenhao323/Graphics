@@ -1,50 +1,7 @@
-// Host-side check of gps/src/dof/camera_effects.cuh (compiled with a plain C++
-// compiler, no CUDA needed). tests/test_camera_effects_parity.py drives it.
-//
-//   test_camera_effects [footprint]   (v1 moment matching) one case per stdin line:
-//       depth fx fy aperture focus coc_max motion_max mx my  mean_x mean_y  cxx cxy cyy  scale_cutoff dof_on
-//     -> mean_x mean_y cov_xx cov_xy cov_yy det alpha_scale alpha_cutoff
-//   test_camera_effects samples       stdin "R aperture frame_seed frame_index sampler ox oy u" per line
-//       (sampler 0 = "ld", 1 = "random"; ox oy u = run offsets, doubles)
-//     -> R*R lines "lens_x lens_y shutter" (GpsDof::make_samples_raw), then a line "end"
-//   test_camera_effects offsets       stdin "run_seed" per line -> "ox oy u" (GpsDof::run_offsets, %.17g)
-//   test_camera_effects prng          stdin "seed count" per line -> count splitmix64 outputs (decimal)
-//   test_camera_effects shifted       stdin "mu_x mu_y depth z_f f_x f_y a_x a_y" -> "m_x m_y" (shifted_mean)
-//   test_camera_effects class         stdin "x y R" -> class_of(x, y, R)
-//   test_camera_effects selfcheck     host emulation of the interleaved splat loop of
-//       gaussian_point_splatting.cu (splatGaussianPointInterleaved<R, MOTION, DOF>, patch 0008
-//       ordering: q0 = base + L xy once, class test on floor(q0 + off_s) first, full splat only
-//       for accepted classes), using the same GpsDof::class_point / class_of_pow2 helpers and
-//       the InterleaveSamples table that make_samples uploads; prints a report and returns
-//       non-zero if a property fails:
-//         (a) every class's tile bounds lie inside the union bounds used for culling
-//         (b) in-focus Gaussians: exactly one candidate is accepted per xy (= pinhole GPS)
-//         (c) defocused / moving Gaussians: mean accepted candidates per xy ~= 1 (both samplers)
-//         (d) R = 1 with a zero lens and no motion reproduces the pinhole mean bit for bit
-//         (e) the table-based class means equal patch 0007's definition
-//             shifted_mean(lerp(p_open, p_close, t_s), z_s, z_f, f, (a.x, -a.y), g_max) up to rounding
-//         (f) the FADD-based class test equals floor-then-class_of, and every accepted
-//             candidate lies in its class
-//         (g) the table is f * (a.x, -a.y) / t of make_samples_raw, zero / one past R*R
-//         (l) [patch 0010] coc_max_px = motion_max_px = 0 by default, and 0 means no clamp (moment
-//             footprint, interleaved g_max / union box, shutter-open state)
-//   test_camera_effects compaction    [patch 0009] host emulation of one 32-lane warp of the R >= 2
-//       splat kernel, patch 0008's per-lane accept loop vs the warp-compacted schedule (popc +
-//       shfl_up scan, rounds of 32, GpsDof::compact_source_lane / nth_set_bit / compact_pack, q0 taken
-//       from the source lane, splat constants read back from the GpsDof::CompactStage words):
-//         (h) nth_set_bit, popc32, compact_source_lane against brute force
-//         (i) the queue holds every (lane, draw, class) hit exactly once
-//         (j) both schedules produce the same multiset of splats (lane, draw, class, pixel, pass,
-//             depth | colour) for random frames / Gaussians, culled lanes, partial last warps and
-//             odd numbers of draws per thread; also prints splat-body rounds per draw
-//         (k) [patch 0010] the consumer's class test, recomputed from the shuffled q0 and the staged
-//             words, reproduces the source lane's hit for every consumed hit
-//       [patch 0010] Both schedules call the kernels' explicitly rounded helpers (GpsDof::sample_factor,
-//       sample_point, class_hit, class_splat, splat_conic / splat_extent, motion_segment,
-//       depth_quantize), i.e. the same arithmetic as the device code, with std::fma for fma_rn.
-//
-// Build with -ffp-contract=off (tests/test_camera_effects_parity.py does): the host versions of
-// GpsDof::mul_rn / add_rn / sub_rn are plain float operations and must not be fused by the compiler.
+// [Test: CUDA vs. Python] Host-side driver for tests/test_camera_effects_parity.py.
+// Compiles src/dof/camera_effects.cuh with the host compiler and evaluates the v1 footprint,
+// the SCPS sampler (make_samples, run_offsets), subpixel classes, candidate shifts and the
+// warp-compaction index math on values read from stdin.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -64,7 +21,7 @@ int run_footprint() {
 		s.dof_enabled = dof_on != 0;
 		s.aperture_radius = A;
 		s.focus_distance = zf;
-		s.coc_max_px = cocmax;     // supersampling factor 1 below -> render-buffer px
+		s.coc_max_px = cocmax;
 		s.motion_max_px = mmax;
 		s.scale_alpha_cutoff = scale_cutoff != 0;
 		CameraEffectsParams p = GpsDof::make_params(s, glm::vec2(fx, fy), 1);
@@ -130,25 +87,22 @@ int run_class() {
 	return 0;
 }
 
-// ---- host emulation of the kernel's interleaved candidate loop (patch 0008 ordering) ----
 struct Case {
 	CameraEffectsParams p;
-	InterleaveSamples T;                     // what render() uploads to c_interleaveSamples
-	glm::vec2 lens[GPSDOF_MAX_CLASSES];      // raw samples (world units) of the same frame
+	InterleaveSamples T;
+	glm::vec2 lens[GPSDOF_MAX_CLASSES];
 	float shutter[GPSDOF_MAX_CLASSES];
 	glm::vec2 p_close, p_open;
 	float z_close, z_open;
 	glm::vec3 cov;
 	int W, H;
-	bool motion;                             // kernel instance MOTION (per frame in GPS)
+	bool motion;
 };
 
-// [patch 0010] the kernels' extent helper (GAUSSIAN_TRUNCATION_STD = 3)
 glm::vec2 ext_of(const glm::vec3& cov) {
 	return GpsDof::splat_extent(cov, 3.0f);
 }
 
-// the kernel's per-Gaussian constants and its class_point lambda
 struct Kern {
 	const Case& c;
 	bool dof;
@@ -177,8 +131,7 @@ int class_test(const int R, const int x, const int y) {
 	return GpsDof::class_of_pow2<1>(x, y);
 }
 
-// patch 0007's definition of the class mean (reference for (e))
-glm::vec2 class_mean_0007(const Case& c, const int s) {
+glm::vec2 class_mean_reference(const Case& c, const int s) {
 	const float t = c.shutter[s];
 	const float z = c.z_open + t * (c.z_close - c.z_open);
 	const glm::vec2 base = c.p_open + t * (c.p_close - c.p_open);
@@ -188,13 +141,11 @@ glm::vec2 class_mean_0007(const Case& c, const int s) {
 
 int fail_class = 0;
 
-// number of accepted candidates for one standard-normal pair (bounds only; the 1/255 test is
-// the pinhole test of the accepted class and does not change the count statistics)
 int accepted(const Case& c, const glm::vec2& off) {
 	const int R = c.p.R, N = R * R;
 	const glm::vec2 ext = ext_of(c.cov);
 	const Kern k(c);
-	if (N == 1) { // single candidate, hoisted per Gaussian
+	if (N == 1) {
 		const glm::vec2 m0 = k.point(0, k.base);
 		glm::ivec2 bmin, bmax;
 		if (!GpsDof::tile_bounds(m0 - ext, m0 + ext, c.W, c.H, bmin, bmax)) return 0;
@@ -203,14 +154,14 @@ int accepted(const Case& c, const glm::vec2& off) {
 	}
 	const glm::vec2 q0 = k.base + off;
 	uint32_t mask = 0u;
-	for (int s = 0; s < N; ++s) { // (1) class test only
+	for (int s = 0; s < N; ++s) {
 		const glm::vec2 q = k.point(s, q0);
 		const int cls = class_test(R, GpsDof::floor_low_bits(q.x), GpsDof::floor_low_bits(q.y));
 		if (cls != GpsDof::class_of(GpsDof::floor_to_int(q.x), GpsDof::floor_to_int(q.y), R)) ++fail_class;
 		mask |= (cls == s ? 1u : 0u) << s;
 	}
 	int n = 0;
-	while (mask) { // (2) full splat for the accepted classes
+	while (mask) {
 		int s = 0;
 		while (!((mask >> s) & 1u)) ++s;
 		mask &= mask - 1u;
@@ -232,18 +183,18 @@ int run_selfcheck() {
 	std::normal_distribution<float> G(0.0f, 1.0f);
 	int fail_union = 0, fail_focus = 0, fail_pinhole = 0, fail_table = 0, n_union = 0;
 	double worst_mean = 0.0;
-	double acc_sum[3] = { 0.0, 0.0, 0.0 };   // per frame sampler (ld, random, ld_fixed_jitter)
+	double acc_sum[3] = { 0.0, 0.0, 0.0 };
 	long long acc_n[3] = { 0, 0, 0 };
 	for (int it = 0; it < 6000; ++it) {
 		CameraEffectsSettings s;
-		const bool dof = (it % 5) != 4;          // every 5th case: motion blur only (the DOF = false body)
+		const bool dof = (it % 5) != 4;
 		s.dof_enabled = dof;
 		s.aperture_radius = 0.001f + 0.2f * U(rng);
 		s.focus_distance = 0.5f + 20.0f * U(rng);
 		s.coc_max_px = (it % 3 == 0) ? 0.0f : 8.0f + 120.0f * U(rng);
 		s.interleaved = true;
 		s.interleave_R = (it % 3 == 0) ? 1 : ((it % 3 == 1) ? 2 : 4);
-		s.frame_sampler = (it / 3) % 3; // GPSDOF_SAMPLER_LD, _RANDOM, _LD_FIXED_JITTER
+		s.frame_sampler = (it / 3) % 3;
 		s.run_seed = static_cast<uint32_t>(it * 31u + 5u);
 		const float f = 400.0f + 3000.0f * U(rng);
 		Case c;
@@ -255,14 +206,13 @@ int run_selfcheck() {
 		c.z_close = 0.3f + 40.0f * U(rng);
 		c.p_open = c.motion ? c.p_close + glm::vec2(60.0f * G(rng), 60.0f * G(rng)) : c.p_close;
 		c.z_open = c.motion ? std::fmax(0.2f, c.z_close + 2.0f * G(rng)) : c.z_close;
-		if (c.motion && (it % 11) == 0) { c.p_open = c.p_close; c.z_open = c.z_close; } // static Gaussian, MOTION kernel
+		if (c.motion && (it % 11) == 0) { c.p_open = c.p_close; c.z_open = c.z_close; }
 		const float sx = 0.8f + 12.0f * U(rng), sy = 0.8f + 12.0f * U(rng), rho = -0.8f + 1.6f * U(rng);
 		c.cov = glm::vec3(sx * sx, rho * sx * sy, sy * sy);
 		const glm::vec2 ext = ext_of(c.cov);
 		const Kern k(c);
 		const int N = c.p.R * c.p.R;
 
-		// (g) table contents
 		for (int j = 0; j < GPSDOF_MAX_CLASSES; ++j) {
 			const bool used = j < N;
 			const float ex = used ? c.p.focal.x * c.lens[j].x : 0.0f;
@@ -272,14 +222,13 @@ int run_selfcheck() {
 			if (!dof && (c.T.lens_px_x[j] != 0.0f || c.T.lens_px_y[j] != 0.0f)) ++fail_table;
 		}
 
-		// (a) per-class bounds inside the union bounds, (e) class means vs patch 0007's definition
 		glm::vec2 lo, hi;
 		GpsDof::interleaved_union_box(c.p, c.p_open, c.p_close, c.z_open, c.z_close, ext, lo, hi);
 		glm::ivec2 umin, umax;
 		const bool uvis = GpsDof::tile_bounds(lo, hi, c.W, c.H, umin, umax);
 		for (int j = 0; j < N; ++j) {
 			const glm::vec2 m = k.point(j, k.base);
-			const glm::vec2 mr = class_mean_0007(c, j);
+			const glm::vec2 mr = class_mean_reference(c, j);
 			const double scale = 1.0 + std::fabs(mr.x) + std::fabs(mr.y) + std::fabs(m.x - k.base.x) + std::fabs(m.y - k.base.y);
 			worst_mean = std::fmax(worst_mean, std::fmax(std::fabs(m.x - mr.x), std::fabs(m.y - mr.y)) / scale);
 			glm::ivec2 bmin, bmax;
@@ -288,7 +237,6 @@ int run_selfcheck() {
 			if (!uvis || bmin.x < umin.x || bmin.y < umin.y || bmax.x > umax.x || bmax.y > umax.y) ++fail_union;
 		}
 
-		// (c) mean number of accepted candidates per xy, Gaussian well inside the screen
 		Case cc = c;
 		cc.p_close = glm::vec2(800.0f, 550.0f);
 		cc.p_open = cc.p_close + (c.p_open - c.p_close) * 0.3f;
@@ -299,8 +247,6 @@ int run_selfcheck() {
 			++acc_n[s.frame_sampler];
 		}
 
-		// (b) in focus, no motion: exactly the pinhole decision (one candidate unless the
-		//     sample falls outside GPS's tile-aligned 3-sigma box, then none)
 		if (dof) {
 			Case cf = cc;
 			cf.motion = false;
@@ -317,7 +263,6 @@ int run_selfcheck() {
 			}
 		}
 
-		// (d) zero lens, no motion, R = 1: the class mean is the pinhole mean
 		Case cp = c;
 		cp.p.R = 1;
 		cp.p.dof_enabled = 1;
@@ -327,9 +272,6 @@ int run_selfcheck() {
 		const glm::vec2 m0 = Kern(cp).point(0, cp.p_close);
 		if (m0.x != cp.p_close.x || m0.y != cp.p_close.y) ++fail_pinhole;
 	}
-	// (l) [patch 0010] unclamped defaults: coc_max_px = motion_max_px = 0, and 0 means no clamp in the moment
-	//     path (coc_radius, blur_footprint), the interleaved classes / union box (defocus_g_max) and the
-	//     shutter-open state (open_state)
 	int fail_defaults = 0;
 	{
 		CameraEffectsSettings d;
@@ -339,12 +281,12 @@ int run_selfcheck() {
 		d.focus_distance = 50.0f;
 		const CameraEffectsParams p = GpsDof::make_params(d, glm::vec2(3000.0f, 3000.0f), 2);
 		if (!(GpsDof::defocus_g_max(p) >= 1e38f)) ++fail_defaults;
-		const glm::vec2 c = GpsDof::coc_radius(p, 0.25f); // f A |1/z - 1/z_f| = 5970 px, far above the old 64 * 2
+		const glm::vec2 c = GpsDof::coc_radius(p, 0.25f);
 		if (std::fabs(c.x - 3000.0f * 0.5f * std::fabs(1.0f / 0.25f - 1.0f / 50.0f)) > 1e-2f) ++fail_defaults;
 		glm::vec2 mean(100.0f, 100.0f);
 		glm::vec3 cov(1.0f, 0.0f, 1.0f);
 		float det = 1.0f, as, ac;
-		GpsDof::blur_footprint(p, 0.25f, glm::vec2(4000.0f, 0.0f), mean, cov, det, as, ac); // 4000 px > old 256 * 2
+		GpsDof::blur_footprint(p, 0.25f, glm::vec2(4000.0f, 0.0f), mean, cov, det, as, ac);
 		if (std::fabs(mean.x - (100.0f - 2000.0f)) > 1e-2f) ++fail_defaults;
 		glm::vec2 po;
 		float zo;
@@ -355,7 +297,7 @@ int run_selfcheck() {
 		CameraEffectsParams pi = p;
 		pi.lens_absmax = glm::vec2(0.5f, 0.5f);
 		GpsDof::interleaved_union_box(pi, pc, pc, 0.25f, 0.25f, glm::vec2(3.0f), lo, hi);
-		if (!(hi.x - pc.x > 5000.0f)) ++fail_defaults; // the box covers the unclamped CoC
+		if (!(hi.x - pc.x > 5000.0f)) ++fail_defaults;
 	}
 	const double mean_ld = acc_sum[0] / static_cast<double>(acc_n[0]);
 	const double mean_rnd = acc_sum[1] / static_cast<double>(acc_n[1]);
@@ -367,7 +309,7 @@ int run_selfcheck() {
 	std::printf("(c) mean accepted candidates per xy: ld %.4f, random %.4f, ld_fixed_jitter %.4f over %lld / %lld / %lld draws (expect 1)\n",
 		mean_ld, mean_rnd, mean_fix, acc_n[0], acc_n[1], acc_n[2]);
 	std::printf("(d) R=1 zero-lens mean differs from the pinhole mean: %d\n", fail_pinhole);
-	std::printf("(e) class mean vs patch 0007 definition: max deviation %.2e (relative to coordinate scale, limit 1e-6)\n", worst_mean);
+	std::printf("(e) class mean vs reference definition: max deviation %.2e (relative to coordinate scale, limit 1e-6)\n", worst_mean);
 	std::printf("(f) class-test / class_of mismatches: %d\n", fail_class);
 	std::printf("(g) class-table entries differing from make_samples_raw: %d\n", fail_table);
 	std::printf("(l) unclamped defaults / 0 = no clamp violations: %d\n", fail_defaults);
@@ -377,19 +319,11 @@ int run_selfcheck() {
 	return ok ? 0 : 1;
 }
 
-// ---------------------------------------------------------------------------------------------
-// [patch 0009] host emulation of one 32-lane warp of splatGaussianPointsKernelInterleaved<R >= 2,
-// MOTION, COMPACT>: patch 0008's per-lane accept loop vs the warp-compacted schedule (Phase A per
-// lane, popc + shfl_up scan, rounds of 32 hits, compact_source_lane / nth_set_bit / compact_pack, q0
-// "shuffled" from the source lane, splat constants read back from the CompactStage staging words).
-// Both schedules run the same splat body; the compacted one only sees what the kernel transports.
-// ---------------------------------------------------------------------------------------------
 
-constexpr int kDepthShift = 36;                          // DEPTH_SHIFT of GPS's config.h (COLOR_BITS)
-constexpr uint64_t kDepthMax = (1ull << 28) - 1;         // DEPTH_MAX of GPS's config.h
-constexpr float kNear = 0.2f, kFar = 10000.0f;           // GPS's near / far plane
+constexpr int kDepthShift = 36;
+constexpr uint64_t kDepthMax = (1ull << 28) - 1;
+constexpr float kNear = 0.2f, kFar = 10000.0f;
 
-// [patch 0010] the kernels' depth word: GpsDof::depth_quantize << DEPTH_SHIFT
 uint64_t depth_word(const float z) {
 	return GpsDof::depth_quantize(z, kNear, kFar, kDepthMax) << kDepthShift;
 }
@@ -406,7 +340,6 @@ struct WFrame {
 		if (motion) return GpsDof::class_point<true, false>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
 		return GpsDof::class_point<false, true>(lx, ly, t, b, g, mot, zo, dz, inv_zf, g_max);
 	}
-	// [patch 0010] the kernels' class test, GpsDof::class_hit<R, MOTION, DOF>
 	template<int RR>
 	bool hit_r(const int s, const glm::vec2& q0, const float g, const glm::vec2& mot, const float zo, const float dz) const {
 		const float lx = T.lens_px_x[s], ly = T.lens_px_y[s], t = T.shutter[s];
@@ -417,7 +350,6 @@ struct WFrame {
 	bool hit(const int s, const glm::vec2& q0, const float g, const glm::vec2& mot, const float zo, const float dz) const {
 		return R == 4 ? hit_r<4>(s, q0, g, mot, zo, dz) : hit_r<2>(s, q0, g, mot, zo, dz);
 	}
-	// [patch 0010] the kernels' splat body, GpsDof::class_splat<MOTION, DOF>
 	bool splat(const int s, const glm::vec2& q0, const glm::vec2& base, const float g, const glm::vec2& mot, const float zo,
 		const float dz, const glm::vec2& ext, const glm::vec3& conic, const float opacity, int& x, int& y, float& z_s) const {
 		const float lx = T.lens_px_x[s], ly = T.lens_px_y[s], t = T.shutter[s];
@@ -429,7 +361,6 @@ struct WFrame {
 	}
 };
 
-// one lane's Gaussian and the kernel's per-thread constants
 struct WLane {
 	bool valid = false;
 	GpsDof::SampleFactor L{ 0.0f, 0.0f, 0.0f };
@@ -437,7 +368,7 @@ struct WLane {
 	glm::vec2 base{ 0.0f }, motion{ 0.0f }, ext{ 0.0f };
 	glm::vec3 conic{ 0.0f };
 	uint64_t color = 0, depth_close = 0;
-	std::vector<glm::vec2> xy; // this thread's draws in pcg2d order
+	std::vector<glm::vec2> xy;
 };
 
 struct SplatRec {
@@ -457,7 +388,6 @@ struct SplatRec {
 	}
 };
 
-// [patch 0010] q0 = base + L xy, GpsDof::sample_point as in both kernels
 glm::vec2 q0_of(const WLane& L, const glm::vec2& xy) {
 	return GpsDof::sample_point(L.base, L.L, xy.x, xy.y);
 }
@@ -469,8 +399,6 @@ uint32_t class_mask(const WFrame& F, const WLane& L, const glm::vec2& q0) {
 	return m;
 }
 
-// the splat body of the accept loop (GpsDof::class_splat, then the depth word), for explicit Gaussian
-// constants; returns true and fills rec if the candidate reaches the depth test / atomic
 bool splat_body(const WFrame& F, const int s, const glm::vec2& q0, const glm::vec2& base, const float g, const glm::vec2& mot,
 	const float zo, const float dz, const glm::vec2& ext, const glm::vec3& conic, const float opacity,
 	const uint64_t depth_close, const uint64_t color, const int pass, SplatRec& rec) {
@@ -482,7 +410,6 @@ bool splat_body(const WFrame& F, const int s, const glm::vec2& q0, const glm::ve
 	return true;
 }
 
-// patch 0008: every lane loops over its own accepted classes; the warp runs max_l popc(mask_l) bodies per draw
 void schedule_per_lane(const WFrame& F, const std::vector<WLane>& lanes, std::vector<SplatRec>& out, long long& rounds) {
 	const int T = F.numPasses * F.K;
 	for (int p = 0; p < T; ++p) {
@@ -509,7 +436,6 @@ void schedule_per_lane(const WFrame& F, const std::vector<WLane>& lanes, std::ve
 	}
 }
 
-// patch 0009: the kernel's compacted schedule, lane by lane in lock step
 template<int BITS>
 void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vector<SplatRec>& out, long long& rounds,
 	long long& rounds_b1, int& fail_queue, int& fail_recompute) {
@@ -517,7 +443,6 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 	constexpr bool PACK = BITS <= 16;
 	const int N = F.R * F.R;
 	const int T = F.numPasses * F.K;
-	// staging (written once per thread), read back by consumers only through the words
 	const bool MOT = F.motion;
 	const int STRIDE = MOT ? GpsDof::CompactStage<true>::STRIDE : GpsDof::CompactStage<false>::STRIDE;
 	std::vector<uint32_t> stage(32 * STRIDE, 0xDEADBEEFu);
@@ -549,8 +474,8 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 	for (int p = 0; p < T; p += B) {
 		uint32_t mask[32];
 		glm::vec2 qa[32], qb[32];
-		int h1[2] = { 0, 0 }; // per-draw warp totals, for the B = 1 round count
-		for (int l = 0; l < 32; ++l) { // Phase A
+		int h1[2] = { 0, 0 };
+		for (int l = 0; l < 32; ++l) {
 			const WLane& L = lanes[l];
 			mask[l] = 0u; qa[l] = qb[l] = glm::vec2(0.0f);
 			if (!L.valid) continue;
@@ -565,7 +490,6 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 			}
 		}
 		rounds_b1 += (h1[0] + 31) / 32 + (h1[1] + 31) / 32;
-		// Phase B: popc + Hillis-Steele scan with __shfl_up_sync semantics (lane < d keeps its value)
 		int cnt[32], incl[32], excl[32];
 		for (int l = 0; l < 32; ++l) incl[l] = cnt[l] = GpsDof::popc32(mask[l]);
 		for (int d = 1; d < 32; d <<= 1) {
@@ -583,10 +507,10 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 		int sum = 0;
 		for (int l = 0; l < 32; ++l) sum += cnt[l];
 		if (sum != total) ++fail_queue;
-		std::vector<int> seen(32 * 32, 0); // (src lane, bit)
+		std::vector<int> seen(32 * 32, 0);
 		for (int r = 0; r < total; r += 32) {
 			++rounds;
-			for (int l = 0; l < 32; ++l) { // consumer lane l
+			for (int l = 0; l < 32; ++l) {
 				const int j = r + l;
 				const int src = GpsDof::compact_source_lane(j, [&](const int k) { return incl[k]; });
 				int excl_src;
@@ -623,8 +547,6 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 					op = GpsDof::stage_float(st[ST::OPACITY]);
 					color = static_cast<uint64_t>(st[ST::COLOR_LO]) | (static_cast<uint64_t>(st[ST::COLOR_HI]) << 32);
 				}
-				// [patch 0010] the consumer's class test with the transported q0 and the staged constants
-				// reproduces the source lane's (same helper, bit-identical arguments)
 				if (!F.hit(s, q0, g, mot, zo, dz)) ++fail_recompute;
 				SplatRec rec;
 				if (splat_body(F, s, q0, base, g, mot, zo, dz, ext, conic, op, depth_close, color, (p + slot) / F.K, rec)) {
@@ -633,7 +555,7 @@ void schedule_compact(const WFrame& F, const std::vector<WLane>& lanes, std::vec
 				}
 			}
 		}
-		for (int l = 0; l < 32; ++l) // every hit consumed exactly once
+		for (int l = 0; l < 32; ++l)
 			for (int b = 0; b < BITS; ++b)
 				if (((mask[l] >> b) & 1u) && seen[l * 32 + b] != 1) ++fail_queue;
 	}
@@ -645,11 +567,9 @@ int run_compaction() {
 	std::normal_distribution<float> G(0.0f, 1.0f);
 	int fail_multiset = 0, fail_queue = 0, fail_bits = 0, fail_recompute = 0, n_warps = 0;
 	long long n_splats = 0, n_draws = 0;
-	// [scenario][0: per-lane loop, 1: compacted B, 2: compacted B = 1, 3: lower bound = any hit]
 	long long rounds[2][4] = { { 0, 0, 0, 0 }, { 0, 0, 0, 0 } };
 	long long draws_sc[2] = { 0, 0 };
 
-	// nth_set_bit / compact_source_lane against brute force
 	for (int it = 0; it < 20000; ++it) {
 		const uint32_t m = static_cast<uint32_t>(rng());
 		const int c = GpsDof::popc32(m);
@@ -678,9 +598,9 @@ int run_compaction() {
 	}
 
 	for (int it = 0; it < 4000; ++it) {
-		const int scenario = it % 2;          // 0: mixed lanes, 1: one defocused Gaussian over the whole warp
+		const int scenario = it % 2;
 		CameraEffectsSettings s;
-		const int kind = (it / 2) % 4;        // 0, 1: DoF; 2: DoF + motion; 3: motion only
+		const int kind = (it / 2) % 4;
 		s.dof_enabled = kind != 3;
 		s.aperture_radius = 0.005f + 0.2f * U(rng);
 		s.focus_distance = 0.5f + 20.0f * U(rng);
@@ -703,11 +623,9 @@ int run_compaction() {
 		const int Ks[3] = { 1, 2, 4 };
 		F.K = Ks[it % 3];
 		F.numPasses = 1 + static_cast<int>(rng() % 3u);
-		if (it % 7 == 0) { F.K = 4; F.numPasses = 1; } // the default (ss = 2, 1 spp)
+		if (it % 7 == 0) { F.K = 4; F.numPasses = 1; }
 		const int T = F.K * F.numPasses;
 
-		// lanes: runs of lanes sharing a Gaussian (the workload distributor's layout), culled lanes,
-		// and a partial last warp (lanes >= n_active have idx >= numPoints)
 		std::vector<WLane> lanes(32);
 		const int n_active = (it % 4 == 1) ? 1 + static_cast<int>(rng() % 32u) : 32;
 		int l = 0;
@@ -722,7 +640,6 @@ int run_compaction() {
 			const float sx = 0.8f + 10.0f * U(rng), sy = 0.8f + 10.0f * U(rng), rho = -0.8f + 1.6f * U(rng);
 			const glm::vec3 cov(sx * sx, rho * sx * sy, sy * sy);
 			const float det = cov.x * cov.z - cov.y * cov.y;
-			// [patch 0010] the per-thread constants exactly as both kernels compute them (GpsDof helpers)
 			L.L = GpsDof::sample_factor(cov);
 			L.base = F.motion ? p_open : p_close;
 			L.motion = F.motion ? GpsDof::motion_segment(p_open, p_close) : glm::vec2(0.0f);
@@ -738,7 +655,7 @@ int run_compaction() {
 				WLane Lk = L;
 				Lk.valid = L.valid && l < n_active;
 				Lk.xy.resize(T);
-				for (int p = 0; p < T; ++p) Lk.xy[p] = glm::vec2(G(rng), G(rng)); // each thread its own stream
+				for (int p = 0; p < T; ++p) Lk.xy[p] = glm::vec2(G(rng), G(rng));
 				lanes[l] = Lk;
 			}
 		}
@@ -754,7 +671,6 @@ int run_compaction() {
 		std::sort(a.begin(), a.end());
 		std::sort(b.begin(), b.end());
 		if (!(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin()))) ++fail_multiset;
-		// lower bound: one body per draw that has any hit in the warp (diag 1's cost)
 		long long r_lb = 0;
 		for (int p = 0; p < T; ++p) {
 			bool any = false;
@@ -773,7 +689,7 @@ int run_compaction() {
 	std::printf("(h) nth_set_bit / popc32 / compact_source_lane vs brute force: %d mismatches\n", fail_bits);
 	std::printf("(i) compacted queue: hits lost / duplicated / scan errors: %d\n", fail_queue);
 	std::printf("(j) warps whose compacted splat multiset (lane, draw, class, pixel, pass, depth|colour) differs from "
-		"patch 0008's per-lane loop: %d / %d (%lld splats, %lld draws per lane in total)\n", fail_multiset, n_warps, n_splats, n_draws);
+		"the per-lane loop: %d / %d (%lld splats, %lld draws per lane in total)\n", fail_multiset, n_warps, n_splats, n_draws);
 	std::printf("(k) consumer-side class test (transported q0, staged constants) != source lane's hit: %d\n", fail_recompute);
 	const char* names[2] = { "mixed lanes (runs of 1-6 lanes per Gaussian, culled lanes, partial warps)",
 		"one defocused Gaussian per warp" };
@@ -788,7 +704,7 @@ int run_compaction() {
 	return ok ? 0 : 1;
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
 	const std::string mode = argc > 1 ? argv[1] : "footprint";

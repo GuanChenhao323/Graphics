@@ -1,8 +1,9 @@
-"""Unit tests of the plan-v2 interleaved sampling prototype (prototype/interleave.py,
-prototype/gps_proto.py interleaved mode).
+"""[Test: SCPS sampler and candidate filtering] Unit tests of prototype/interleave.py and gps_proto.py.
 
-Run:  python tests/test_interleave_proto.py      (or collect with pytest)
+Usage:
+    python tests/test_interleave_proto.py
 """
+
 from __future__ import annotations
 
 import math
@@ -15,9 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "prototype"))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
 
-from cameras import PinholeCamera, lens_camera  # noqa: E402
-from gps_proto import LensCamera, Splat, render_frames  # noqa: E402
-from interleave import (  # noqa: E402
+from cameras import PinholeCamera, lens_camera
+from gps_proto import LensCamera, Splat, render_frames
+from interleave import (
     SAMPLERS,
     SplitMix64,
     clamp_R,
@@ -39,17 +40,17 @@ def _inverse_concentric(x, y):
     r = math.hypot(x, y)
     th = math.atan2(y, x)
     q = math.pi / 4
-    if -q <= th <= q:                      # right: r = a, phi = q b / a
+    if -q <= th <= q:
         a = r
         b = a * th / q
-    elif q < th <= 3 * q:                  # top: r = b, phi = 2q - q a / b
+    elif q < th <= 3 * q:
         b = r
         a = (2 * q - th) / q * b
-    elif th > 3 * q or th < -3 * q:        # left: r = a < 0
+    elif th > 3 * q or th < -3 * q:
         ph = th - math.pi if th > 0 else th + math.pi
         a = -r
         b = a * ph / q
-    else:                                  # bottom: r = b < 0
+    else:
         ph = th + math.pi
         b = -r
         a = (2 * q - ph) / q * b
@@ -59,19 +60,17 @@ def _inverse_concentric(x, y):
 def test_known_answer_vectors():
     sm = SplitMix64(0)
     assert sm.next() == 0xE220A8397B1DCDAF
-    assert SplitMix64(2 ** 32 + 7).state == 7               # frame_seed is truncated to 32 bits
+    assert SplitMix64(2 ** 32 + 7).state == 7
     u = SplitMix64(0).uniform()
     assert u == (0xE220A8397B1DCDAF >> 11) * 2.0 ** -53
     for smp in SAMPLERS:
         l0, t0 = make_samples(4, 0.3, 5, 3, run_offsets(9), smp)
         l1, t1 = make_samples(4, 0.3, 2 ** 32 + 5, 3, run_offsets(9), smp)
         assert np.array_equal(l0, l1) and np.array_equal(t0, t1)
-    # patch 0007 output (float32 bit patterns), which sampler="random" must reproduce for ever
     lens, t = make_samples(2, 0.37, 5, frame_index=11, run_offsets=(0.5, 0.25, 0.75), sampler="random")
     assert [hex(v) for v in lens.ravel().view(np.uint32)] == [
         '0x3aeddfc4', '0x3e64d17f', '0x3e8890e5', '0x3e710dff', '0x3e8fc8ea', '0x3b95a426', '0xbe96b3d4', '0x3d005ff6']
     assert [hex(v) for v in t.view(np.uint32)] == ['0x3de6a4ac', '0x3f37f3b9', '0x3e917f76', '0x3f5cf928']
-    # run offsets = first three uniform() of the job seed's stream
     rng = SplitMix64(4099)
     assert run_offsets(4099) == (rng.uniform(), rng.uniform(), rng.uniform())
 
@@ -84,8 +83,7 @@ def test_ld_shift_is_r2_and_golden_ratio():
         assert sy == (f * 0.5698402909980532 + off[1]) % 1.0
         assert o == (f * 0.6180339887498949 + off[2]) % 1.0
         assert 0.0 <= sx < 1.0 and 0.0 <= sy < 1.0 and 0.0 <= o < 1.0
-    assert ld_shift(2 ** 32 + 5, off) == ld_shift(5, off)    # f is a uint32
-    # ld shutter strata share one phase: tt = (k + o_f) / n
+    assert ld_shift(2 ** 32 + 5, off) == ld_shift(5, off)
     for R in (1, 2, 4):
         n = R * R
         _, t = make_samples(R, 1.0, 77, 9, off, "ld")
@@ -114,7 +112,7 @@ def test_ld_fixed_jitter_lens_depends_on_frame_index_only():
             assert np.array_equal(a, b)
         c, _ = make_samples(R, 0.2, 123, 1, off, "ld")
         d, _ = make_samples(R, 0.2, 98765, 1, off, "ld")
-        assert R == 1 or not np.array_equal(c, d)          # plain ld: per-frame jitter
+        assert R == 1 or not np.array_equal(c, d)
 
 
 def test_random_sampler_ignores_frame_index_and_offsets():
@@ -151,7 +149,7 @@ def test_R_clamp_and_dtypes():
         lens, t = make_samples(3, 1.0, 9, sampler=smp)
         assert lens.shape == (4, 2) and t.shape == (4,)
         assert lens.dtype == np.float32 and t.dtype == np.float32
-        lens0, t0 = make_samples(4, 0.0, 9, 4, OFFSETS[1], smp)   # aperture 0 still draws the full sequence
+        lens0, t0 = make_samples(4, 0.0, 9, 4, OFFSETS[1], smp)
         assert np.all(lens0 == 0) and np.array_equal(t0, make_samples(4, 1.0, 9, 4, OFFSETS[1], smp)[1])
 
 
@@ -166,15 +164,14 @@ def test_lens_stratified_one_per_cell_inside_disc():
                 r = np.hypot(lens[:, 0].astype(np.float64), lens[:, 1].astype(np.float64))
                 assert np.all(r <= A * (1 + 1e-6))
                 if smp == "random":
-                    rng = SplitMix64(seed)          # the Cranley-Patterson shift = first two uniform()
+                    rng = SplitMix64(seed)
                     sx, sy = rng.uniform(), rng.uniform()
                 else:
-                    sx, sy, _ = ld_shift(f, off)    # R2 point of the frame index + run offset
+                    sx, sy, _ = ld_shift(f, off)
                 for k in range(R * R):
                     u, v = _inverse_concentric(float(lens[k, 0]) / A, float(lens[k, 1]) / A)
                     fu = ((u - sx) % 1.0) * R
                     fv = ((v - sy) % 1.0) * R
-                    # float32 storage: allow a sample within 1e-5 of a cell edge to fall either side
                     ok_i = any(int(math.floor(fu + e)) % R == k % R for e in (-1e-5, 0, 1e-5))
                     ok_j = any(int(math.floor(fv + e)) % R == k // R for e in (-1e-5, 0, 1e-5))
                     assert ok_i and ok_j, (R, seed, smp, k, fu, fv)
@@ -193,7 +190,7 @@ def test_shutter_one_per_interval_and_permuted():
             assert sorted(cells.tolist()) == list(range(n))
             if R == 4:
                 perms.add(tuple(cells))
-    assert len(perms) > 40                          # a fresh permutation per frame
+    assert len(perms) > 40
 
 
 def test_lens_and_shutter_uncorrelated_marginally_uniform():
@@ -201,7 +198,7 @@ def test_lens_and_shutter_uncorrelated_marginally_uniform():
         lens, t = make_samples_batch(4, 1.0, np.arange(4000, dtype=np.uint64), run_offsets=OFFSETS[1], sampler=smp)
         lens, t = lens.astype(np.float64), t.astype(np.float64)
         r2 = (lens ** 2).sum(-1)
-        for s in (0, 5, 15):                        # every class is uniform on the disc
+        for s in (0, 5, 15):
             assert abs(r2[:, s].mean() - 0.5) < 0.02, smp
             assert abs(lens[:, s, 0].mean()) < 0.03 and abs(lens[:, s, 1].mean()) < 0.03, smp
             assert abs(t[:, s].mean() - 0.5) < 0.02, smp
@@ -214,7 +211,7 @@ def test_scalar_and_batch_bit_identical():
     for smp in SAMPLERS:
         for off in OFFSETS:
             for R in (1, 2, 3, 4):
-                L, T = make_samples_batch(R, 0.05, seeds, run_offsets=off, sampler=smp)  # frame indices 0..F-1
+                L, T = make_samples_batch(R, 0.05, seeds, run_offsets=off, sampler=smp)
                 for f, sd in enumerate(SEEDS):
                     l1, t1 = make_samples(R, 0.05, sd, f, off, smp)
                     assert np.array_equal(l1, L[f]) and np.array_equal(t1, T[f]), (smp, R, f)
@@ -234,7 +231,7 @@ def test_class_of():
         s = class_of(xs, ys, R)
         assert s.min() == 0 and s.max() == R * R - 1
         assert all(int(class_of(int(x), int(y), R)) == int(v) for x, y, v in zip(xs.ravel(), ys.ravel(), s.ravel()))
-        blk = s[R:2 * R, 2 * R:3 * R]               # any aligned R x R block holds every class once
+        blk = s[R:2 * R, 2 * R:3 * R]
         assert sorted(blk.ravel().tolist()) == list(range(R * R))
 
 
@@ -260,7 +257,6 @@ def test_shifted_mean_matches_lens_camera():
         mu1, _ = project(*lens_camera(cam, a, z_f))
         pred = shifted_mean(mu0, z0, z_f, (cam.fx, cam.fy), a)
         assert np.allclose(pred, mu1, atol=1e-8, rtol=0), (pred, mu1)
-        # the sign matters: a point nearer than focus moves opposite to the lens offset
         if depth < z_f:
             assert np.all(np.sign(mu1 - mu0) == -np.sign(a))
 
@@ -292,8 +288,6 @@ def test_shared_alias_is_interleaved_R1():
 
 
 def test_interleaved_classes_see_their_own_lens_sample():
-    """A single tiny opaque Gaussian far from focus: in frame f, a class-s pixel can only be
-    hit near mu_s = shifted_mean(mu, lens_s), i.e. the classes really use different samples."""
     from interleave import make_samples as ms
     cam = LensCamera(f_px=(1000.0, 1000.0), focus=1.0, aperture=0.01)
     sp = [Splat(mean=np.array([40.2, 40.7]), cov=np.eye(2) * 0.36, alpha=1.0, depth=0.4,
@@ -301,7 +295,6 @@ def test_interleaved_classes_see_their_own_lens_sample():
     R = 2
     off = run_offsets(5)
     for smp in SAMPLERS:
-        # gps_proto defaults to sampler="random" (patch 0007), so that results/multilayer stays valid
         kw = {} if smp == "random" else dict(sampler=smp, run_offsets=off)
         _, hit = render_frames(sp, 80, 80, 40, mode="interleaved", R=R, cam=cam, seed=2, frame_seed0=77, **kw)
         for f in range(40):

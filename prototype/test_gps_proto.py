@@ -1,15 +1,12 @@
-"""Validation of the NumPy GPS re-implementation (prompt step 2, part 1).
+"""[GPS core, validation] Checks the NumPy GPS prototype against analytic results.
 
-Checks
-  A. GPS's float polynomials for Li2 / Li2^{-1} against the exact functions.
-  B. Monte-Carlo sampler == analytic expectation 1 - exp(-Lambda) (pinhole).
-  C. Unbiasedness of GPS's Poisson correction: a black, alpha = 1 Gaussian on a
-     white background converges to the analytic alpha(q) within 1/255.
-  D. 64-bit atomicMin frame buffer keeps the nearest point.
+Li2 polynomial accuracy, Monte Carlo coverage vs. analytic coverage, unbiased
+convergence of an alpha = 1 Gaussian and the atomicMin buffer emulation.
 
-Run:  python prototype/test_gps_proto.py [--spp 200000] [--out results/proto]
-(also collected by pytest if it is installed: functions named test_*).
+Usage:
+    python prototype/test_gps_proto.py --spp 200000 --out results/proto
 """
+
 from __future__ import annotations
 
 import argparse
@@ -22,7 +19,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from gps_numerics import (  # noqa: E402
+from gps_numerics import (
     LI2_MAX,
     gps_dilog_poly,
     gps_inv_dilog_poly,
@@ -30,7 +27,7 @@ from gps_numerics import (  # noqa: E402
     li2,
     li2_inv,
 )
-from gps_proto import (  # noqa: E402
+from gps_proto import (
     Gaussian2D,
     expected_coverage,
     pack,
@@ -96,11 +93,9 @@ def convergence_alpha1(n_spp=200000, seed=2, sigma=6.0, size=64, exact_li2=True,
     dt = time.time() - t0
     xs, ys = np.meshgrid(np.arange(size) + 0.5, np.arange(size) + 0.5)
     alpha_center = g.value(xs, ys)
-    # GPS truncation (3-sigma tile rectangle and 1/255 corner cutoff) is part of
-    # the renderer; compare inside the region where the target is above cutoff.
     an = expected_coverage(g, size, size, sub=16)
     inside = alpha_center >= 2.0 / 255.0
-    img_mc = 1.0 - cov_mc           # white background, black Gaussian
+    img_mc = 1.0 - cov_mc
     img_ref = 1.0 - alpha_center
     err = np.abs(img_mc - img_ref)[inside]
     err_an = np.abs((1.0 - an) - img_ref)[inside]
@@ -116,7 +111,6 @@ def convergence_alpha1(n_spp=200000, seed=2, sigma=6.0, size=64, exact_li2=True,
 def test_alpha1_unbiased_small():
     r, _, _ = convergence_alpha1(n_spp=20000)
     assert r["max_abs_err_analytic_vs_alpha"] < 1.0 / 255.0, r
-    # MC noise at 2e4 spp is ~0.0035 per pixel, allow 5 sigma
     assert r["max_abs_err_mc_vs_alpha"] < 1.0 / 255.0 + 5 * r["mc_noise_std_max"], r
 
 
@@ -180,7 +174,7 @@ def main():
             a.set_xticks([]), a.set_yticks([])
         fig.tight_layout()
         fig.savefig(os.path.join(args.out, "alpha1_convergence.png"), dpi=130)
-    except Exception as e:  # pragma: no cover
+    except Exception as e:
         print("plot skipped:", e)
 
     with open(os.path.join(args.out, "gps_proto_validation.json"), "w") as f:

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Syntax-only check of the patched GPS sources with clang in CUDA mode, using the
-# stub CUDA headers in ./stub (no CUDA toolkit or GPU needed). This catches typos
-# and type errors in host and device code; it does NOT replace a real nvcc build.
+# [Tests] Syntax-only check of the patched renderer with clang in CUDA mode,
+# using the stub CUDA headers in ./stub (no CUDA toolkit or GPU needed).
 #
 #   tests/cuda_syntax/check.sh [path/to/patched/gps]   (default: build/gps)
 set -u
@@ -18,14 +17,10 @@ fail=0; n_ok=0; n_fail=0; n_skip=0
 check() {  # $1 = file, rest = extra flags
   local f="$1"; shift
   local out
-  # diagnostics only ("error:" / "fatal error:"), so identifiers containing "error" do not count
   out=$("$CLANG" "${COMMON[@]}" "${INC[@]}" "$@" "$f" 2>&1 | grep -E "(^|[^a-zA-Z_])error:" )
   if [ -n "$out" ]; then echo "FAIL $f $*"; echo "$out" | head -20; fail=1; n_fail=$((n_fail+1)); else echo "ok   $f $*"; n_ok=$((n_ok+1)); fi
 }
 CU=(-x cuda -nocudainc -nocudalib -D__CUDACC__ -include "$STUB/cuda_runtime.h")
-# Unmodified upstream files the stub environment cannot parse:
-#   gaussian_loader.cu, workload_distributor.cu : use thrust algorithms (thrust is stubbed out here)
-#   frustum_renderer.cu                         : "<< <grid, block >> >" launch spelling only nvcc accepts
 SKIP="src/core/gaussians/gaussian_loader.cu src/core/random/workload/workload_distributor.cu src/core/rendering/passes/frustum_renderer.cu"
 for f in $(cd "$GPS" && find src -name '*.cu' | sort); do
   case " $SKIP " in *" $f "*) echo "skip $f (see comment)"; n_skip=$((n_skip+1)); continue;; esac

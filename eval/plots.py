@@ -1,31 +1,14 @@
-"""Figures for the report.
+"""[Evaluation] Plots and tables for the report, including the main comparison table.
 
-    python eval/plots.py curves runs/dof_bicycle/metrics.csv --out runs/dof_bicycle/plots
-        psnr_vs_spp.png      PSNR vs spp per effect (variant 'ours')
-        frame_time.png       median GPU frame time per effect and variant
-        stages.png           per-stage GPU time (preprocess / distribute / splat / resolve)
-        ablation.png         PSNR of every variant at the highest spp
-
+Usage:
+    python eval/plots.py curves  runs/<run>/metrics.csv --out runs/<run>/plots
+    python eval/plots.py methods runs/<run>/metrics.csv --out runs/<run>/plots
+    python eval/plots.py crops   runs/<run>/metrics_crops.csv --out runs/<run>/plots
     python eval/plots.py scaling runs/scaling_* --out results/scaling
-        frame time vs number of Gaussians (log-log), one line per effect (and method, E4);
-        scaling_ratio.png: frame time / pinhole per scene size
-
-Plan v2 (runs with ``methods:``; series colour/marker fixed per method name)
-    python eval/plots.py methods runs/e1_interleave_bicycle/metrics.csv --out .../plots
-        psnr_vs_frames_by_method.png  (E1) one panel per effect, one line per method, pinhole dashed
-        r_ablation.png                PSNR bars per effect x method at 4 and 64 frames
-        time_ratio_by_method.png      GPU time / pinhole at the largest frame count (<= 1.15 line)
-    python eval/plots.py crops runs/e3_multilayer_bias/metrics_crops.csv --out .../plots
-        crop_bias.png                 (E3) signed bias, RMSE, luminance bias per crop and method
-    python eval/tools/ghosting_grid.py ...   (E2) crop triptychs, see that file
-
-E8 (the report's main table; eval/configs/e8_baselines.yaml, scripts/run_e8.sh)
-    python eval/plots.py e8_table --quality runs/e8_baselines_quality \
-        --speed runs/e8_baselines_x1 runs/e8_baselines_x4 ... runs/e8_baselines_truck --out results/e8
-        main_table.md / .csv   one row per method: quality per effect (mean over cameras, 64 frames),
-                               E3 crop signed bias, ms per frame per scene, VRAM; OOM / n.a. as text
-        main_figure.png        (a) PSNR per method grouped by effect, (b) ms vs Gaussian count (log-log)
+    python eval/plots.py e8_table --quality runs/e8_main_table_quality \
+        --speed runs/e8_main_table_x1 ... runs/e8_main_table_truck --out results/e8
 """
+
 from __future__ import annotations
 
 import argparse
@@ -61,14 +44,16 @@ def fnum(v):
         return float("nan")
 
 
+# ------------------------------------------------------------------------------
+# Per-run curves: PSNR vs. samples, frame time, stage timings
+# ------------------------------------------------------------------------------
 def curves(csv_path, out):
     plt = _plt()
     os.makedirs(out, exist_ok=True)
-    rows = [r for r in read_rows(csv_path) if r.get("psnr") not in (None, "")]   # skip timing-only rows (E8)
+    rows = [r for r in read_rows(csv_path) if r.get("psnr") not in (None, "")]
     if not rows:
         print("curves: no image rows")
         return
-    # with several methods (plan v2) every (variant, method) is its own series "variant/method"
     multi = len({r.get("method") or "default" for r in rows}) > 1
 
     def series(r):
@@ -145,14 +130,9 @@ def curves(csv_path, out):
     print(f"plots -> {out}")
 
 
-# ---------------------------------------------------------------------------------------------
-# plan v2: per-method figures (E1, E3, E4)
-
-# categorical slots in fixed order (dataviz reference palette, light mode); a method keeps its
-# colour across every figure because the slot follows the method name, not its rank
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
-METHOD_ORDER = ["r1", "r2", "r4", "moment", "dofgs", "default"]
+METHOD_ORDER = ["r1", "r2", "r4", "moment", "default"]
 INK, MUTED = "#0b0b0b", "#52514e"
 
 
@@ -192,8 +172,10 @@ def _mean_by(rows, keyf, val):
     return {k: float(np.nanmean(v)) if np.isfinite(v).any() else float("nan") for k, v in g.items()}
 
 
+# ------------------------------------------------------------------------------
+# Method comparison and foreground crop bias
+# ------------------------------------------------------------------------------
 def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_target=35.0, time_limit=1.15):
-    """E1: psnr_vs_frames_by_method.png, r_ablation.png, time_ratio_by_method.png."""
     plt = _plt()
     os.makedirs(out, exist_ok=True)
     rows = read_rows(csv_path)
@@ -208,7 +190,6 @@ def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_tar
     ms = _mean_by(rows, lambda r: (r["effect"], r["method"], int(r["frames"])), "gpu_ms_median")
     written = []
 
-    # (a) PSNR vs frames, one panel per effect, one line per method (+ pinhole dashed)
     nc = min(3, max(1, len(effects)))
     nr = (len(effects) + nc - 1) // nc
     fig, axs = plt.subplots(nr, nc, figsize=(3.4 * nc, 2.7 * nr), squeeze=False, sharey=True)
@@ -241,7 +222,6 @@ def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_tar
     plt.close(fig)
     written.append(p)
 
-    # (b) R ablation: PSNR bars per effect and method at the given frame counts
     fr_avail = sorted({k[2] for k in psnr})
     panels = [f for f in ablation_frames if f in fr_avail] or fr_avail[-1:]
     fig, axs = plt.subplots(1, len(panels), figsize=(max(5.0, 0.9 * len(effects) + 2) * len(panels) / 1.4, 3.4),
@@ -259,7 +239,7 @@ def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_tar
         ax.set_title(f"{f} frames", fontsize=9, color=INK)
         _style_axes(ax)
     vals = [psnr.get((e, m, f), np.nan) for e in effects for m in bm for f in panels] + [psnr_target]
-    axs[0, 0].set_ylim(max(0.0, np.floor(np.nanmin(vals)) - 3), np.ceil(np.nanmax(vals)) + 1)  # dB, shared
+    axs[0, 0].set_ylim(max(0.0, np.floor(np.nanmin(vals)) - 3), np.ceil(np.nanmax(vals)) + 1)
     axs[0, 0].set_ylabel("PSNR vs reference (dB)", fontsize=8, color=MUTED)
     h, lab = axs[0, 0].get_legend_handles_labels()
     fig.legend(h, lab, loc="lower center", ncol=min(len(lab), 6), fontsize=7, frameon=False)
@@ -269,7 +249,6 @@ def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_tar
     plt.close(fig)
     written.append(p)
 
-    # frame time relative to pinhole at the largest frame count (E1/E4: <= 1.15)
     top = fr_avail[-1]
     pin = ms.get(("pinhole", "default", top))
     if pin and pin == pin:
@@ -294,10 +273,6 @@ def methods_plots(csv_path, out, variant=None, ablation_frames=(4, 64), psnr_tar
 
 
 def crops_plots(crops_csv, out, frames=None):
-    """E3: crop_bias.png - signed bias and RMSE per (effect, crop), one bar per method.
-
-    Each method is taken at its largest frame count (or ``frames`` if given and present;
-    baselines have a single deterministic image, frames = 1)."""
     plt = _plt()
     os.makedirs(out, exist_ok=True)
     rows = read_rows(crops_csv)
@@ -341,6 +316,9 @@ def crops_plots(crops_csv, out, frames=None):
     return p
 
 
+# ------------------------------------------------------------------------------
+# Scaling study: frame time vs. number of Gaussians
+# ------------------------------------------------------------------------------
 def ply_count(path):
     from ply_io import _parse_header, resolve_model_path
     if os.path.isdir(path):
@@ -350,7 +328,6 @@ def ply_count(path):
 
 
 def _series_key(meta):
-    """'effect/variant' (old runs) or 'effect/method' (runs with methods; pinhole stays 'pinhole')."""
     m = meta.get("method")
     if m is None:
         return meta["effect"] + "/" + meta["variant"]
@@ -360,11 +337,9 @@ def _series_key(meta):
 
 
 def scaling(run_dirs, out):
-    """Frame time vs number of Gaussians, one line per effect and method (E4) or variant (old runs);
-    with a pinhole series also the overhead ratio vs pinhole (scaling_ratio.png)."""
     plt = _plt()
     os.makedirs(out, exist_ok=True)
-    pts = defaultdict(list)  # series -> [(n, ms)]
+    pts = defaultdict(list)
     for d in run_dirs:
         for man_path in glob.glob(os.path.join(d, "manifest.json")):
             with open(man_path) as f:
@@ -434,28 +409,20 @@ def scaling(run_dirs, out):
     print(f"scaling -> {out}")
 
 
-# ---------------------------------------------------------------------------------------------
-# E8: the report's main table (docs/plan_v2_interleaved.md Sec. 5.1)
-
-# (metrics.csv method label, table row, note); rows not listed here are appended in name order
 E8_ROWS = [
     ("gs_pinhole", "3DGS pinhole (gsplat)", ""),
     ("gps_pinhole", "GPS pinhole", ""),
     ("accum16", "3DGS accumulation buffer N=16", "ref"),
     ("accum64", "3DGS accumulation buffer N=64", "ref"),
-    ("dofgs", "3DGS + DOF-GS-style CoC", ""),
-    ("postdof", "GPS + post-process DoF", "dof_only"),
     ("moment", "GPS + v1 moment matching", ""),
-    ("r2", "GPS + interleaved R=2 (ours)", ""),
-    ("r4", "GPS + interleaved R=4", ""),
+    ("r2", "SCPS R=2 (ours)", ""),
+    ("r4", "SCPS R=4", ""),
 ]
-E8_STYLE = {   # fixed per row; dofgs / moment / r2 / r4 keep their E1/E3 colours
+E8_STYLE = {
     "gs_pinhole": {"color": MUTED, "marker": "o", "linestyle": ":"},
     "gps_pinhole": {"color": "#9a9893", "marker": "s", "linestyle": "--"},
     "accum16": {"color": SERIES[6], "marker": "^", "linestyle": "-"},
     "accum64": {"color": SERIES[7], "marker": "v", "linestyle": "-"},
-    "dofgs": {"color": SERIES[4], "marker": "D", "linestyle": "-"},
-    "postdof": {"color": SERIES[5], "marker": "P", "linestyle": "-"},
     "moment": {"color": SERIES[3], "marker": "s", "linestyle": "-"},
     "r2": {"color": SERIES[1], "marker": "o", "linestyle": "-"},
     "r4": {"color": SERIES[2], "marker": "X", "linestyle": "-"},
@@ -464,13 +431,16 @@ GPS_KINDS = ("pinhole", "moment", "interleaved", "")
 E8_QUALITY = ("psnr", "ssim", "lpips", "flip")
 
 
+# ------------------------------------------------------------------------------
+# Main comparison table (E8) and its figure
+# ------------------------------------------------------------------------------
 def _read_run_csv(d, fn="metrics.csv"):
     p = d if d.endswith(".csv") else os.path.join(d, fn)
     return read_rows(p) if os.path.exists(p) else []
 
 
 def _speed_tag(spec):
-    """'TAG=dir' or a run dir whose basename ends in _<tag> (e8_baselines_x4 -> x4)."""
+    """'TAG=dir' or a run dir whose basename ends in _<tag> (e8_main_table_x4 -> x4)."""
     if "=" in spec and not os.path.exists(spec):
         t, d = spec.split("=", 1)
         return t, d
@@ -484,7 +454,6 @@ def _fmt_n(n):
 
 def e8_collect(quality_dirs, speed_specs, frames=64, effects=("dof16", "mbcam48"),
                speed_effects=("pinhole", "dof16", "mbcam48")):
-    """Aggregate E8 runs into {methods, quality, crops, speed, scenes} (see e8_table)."""
     q = [r for d in quality_dirs for r in _read_run_csv(d) if r.get("psnr") not in (None, "")]
     cr = [r for d in quality_dirs for r in _read_run_csv(d, "metrics_crops.csv")]
     for r in q + cr:
@@ -534,14 +503,13 @@ def e8_collect(quality_dirs, speed_specs, frames=64, effects=("dof16", "mbcam48"
             if e not in speed_effects:
                 continue
             speed[(tag, m, e)] = _speed_cell(rs)
-        # GPS methods are not fanned out on the pinhole effect: their pinhole time is "default"
         for m in {r["method"] for r in rows if r.get("variant") != "timing" and r.get("method_kind") in GPS_KINDS[:3]}:
             if (tag, "default", "pinhole") in speed and (tag, m, "pinhole") not in speed:
                 speed[(tag, m, "pinhole")] = dict(speed[(tag, "default", "pinhole")], inherited=True)
     known = [k for k, _, _ in E8_ROWS]
     seen = {m for m, _ in quality} | {m for _, m, _ in speed}
     seen.discard("default")
-    methods = [k for k in known if k in seen or k in ("accum16", "accum64")] + sorted(seen - set(known))
+    methods = [k for k in known if k in seen or k in ("accum16", "accum64")]
     cams = sorted({int(fnum(r["camera"])) for r in q if fnum(r.get("camera")) == fnum(r.get("camera"))})
     return {"methods": methods, "quality": quality, "crops": crops, "cameras": cams, "crop_names": crop_names, "speed": speed,
             "scenes": scenes, "effects": list(effects), "speed_effects": list(speed_effects),
@@ -556,8 +524,7 @@ def _group(rows, keyf):
 
 
 def _speed_cell(rs):
-    """Median over cameras of the per-camera median frame time; VRAM = max over cameras.
-    Any OOM / error camera makes the cell OOM / error."""
+    """Median over cameras of the per-camera median frame time; VRAM = max over cameras. Any OOM / error camera makes the cell OOM / error."""
     st = [r.get("status") or "ok" for r in rs]
     vram = [fnum(r.get("peak_mem_mb")) if r.get("variant") == "timing" else fnum(r.get("gpu_mem_used_mb")) for r in rs]
     vram = [v for v in vram if v == v]
@@ -620,13 +587,6 @@ def _vram_gb(agg, tag, m):
 
 def e8_table(quality_dirs, speed_specs, out, frames=64, effects=("dof16", "mbcam48"),
              speed_effects=("pinhole", "dof16", "mbcam48"), figure=True):
-    """results/e8/main_table.md + main_table.csv (+ main_figure.png): one row per method.
-
-    Quality: mean over the cameras of the quality run per effect, GPS methods at ``frames``
-    (64), baselines (one deterministic image) as they are; crop columns = signed bias
-    mean(test - ref) per E3 crop. Speed: per scene, median over cameras of the per-job median
-    GPU frame time (ms) per effect and the largest VRAM over cameras and effects (GPS:
-    gpu_mem_used_mb = device used; gsplat: torch peak allocated). OOM / n.a. are text."""
     os.makedirs(out, exist_ok=True)
     agg = e8_collect(quality_dirs, speed_specs, frames, effects, speed_effects)
     methods, crops_n, scenes = agg["methods"], agg["crop_names"], agg["scenes"]
@@ -666,27 +626,21 @@ def e8_table(quality_dirs, speed_specs, out, frames=64, effects=("dof16", "mbcam
                 for c, v in zip(crops_n, vs):
                     rec[f"{e}_crop_{c}_bias"] = "" if v is None else v
         for s in scenes:
-            if m == "postdof":
-                cells.append("n.a. (CPU filter)")
-            else:
-                cells.append(" / ".join(_tcell(agg, s["tag"], m, e) for e in blur_fx))
+            cells.append(" / ".join(_tcell(agg, s["tag"], m, e) for e in blur_fx))
             for e in speed_effects:
                 c = agg["speed"].get((s["tag"], m, e))
                 rec[f"{s['tag']}_{e}_ms"] = ("" if c is None else (c["ms"] if c["status"] == "ok" else c["status"]))
                 rec[f"{s['tag']}_{e}_vram_mb"] = "" if c is None or c["vram_mb"] != c["vram_mb"] else c["vram_mb"]
             rec[f"{s['tag']}_n_gaussians"] = s["n_gaussians"]
         for s in scenes:
-            cells.append("n.a." if m == "postdof" else _vram_gb(agg, s["tag"], m))
+            cells.append(_vram_gb(agg, s["tag"], m))
         lines.append("| " + " | ".join(cells) + " |")
         csv_rows.append(rec)
 
-    # speed detail: every effect, ratio vs GPS pinhole of the same scene and effect
     det = ["| method | scene | Gaussians | " + " | ".join(f"{e} ms" for e in speed_effects)
            + " | " + " | ".join(f"{e} / GPS pinhole" for e in blur_fx) + " | renders / frame | VRAM GB |",
            "|" + "---|" * (5 + len(speed_effects) + len(blur_fx))]
     for m in methods:
-        if m == "postdof":
-            continue
         for s in scenes:
             t = s["tag"]
             if not any((t, m, e) in agg["speed"] for e in speed_effects):
@@ -721,7 +675,7 @@ def e8_table(quality_dirs, speed_specs, out, frames=64, effects=("dof16", "mbcam
         "8 cameras of the E4 path, 32 timed frames after 8 warm-up frames; cell = median over cameras of the "
         "per-camera median GPU ms per frame. Frame definitions: docs/headless_jobs.md 'E8 timing protocol' "
         "(GPS: one 1-spp frame of the progressive estimate; accumulation buffer: N renders = one finished image; "
-        "DOF-GS / 3DGS pinhole: one render = one finished image).",
+        "3DGS pinhole: one render = one finished image).",
         "VRAM: GPS = device memory in use after the job (cudaMemGetInfo, incl. the CUDA context); gsplat rows = "
         "torch.cuda.max_memory_allocated (scene + peak transient, excl. context); OOM = the job ran out of memory.",
         "Post-process DoF: DoF only, the layered gather filter is a CPU reference implementation, so no speed.",
@@ -747,9 +701,6 @@ def e8_table(quality_dirs, speed_specs, out, frames=64, effects=("dof16", "mbcam
 
 
 def e8_figure(agg, out):
-    """(a) PSNR at 64 frames per method, grouped by effect; (b) frame time vs Gaussian count,
-    one line per method over the tiled bicycle scenes (dof16 solid, mbcam48 dashed), other
-    scenes (truck) as hollow markers, OOM as a cross at the top edge."""
     plt = _plt()
     fig, (ax, bx) = plt.subplots(1, 2, figsize=(11.0, 4.4))
     effects, methods = agg["effects"], agg["methods"]
@@ -774,8 +725,6 @@ def e8_figure(agg, out):
     ymax = max([c["ms"] for c in agg["speed"].values() if c["status"] == "ok"] or [1.0]) * 1.5
     oom_drawn = False
     for m in methods:
-        if m == "postdof":
-            continue
         st = E8_STYLE.get(m, method_style(m, methods))
         for e, ls in (("dof16", "-"), ("mbcam48", "--")):
             pts = [(s["n_gaussians"], agg["speed"].get((s["tag"], m, e))) for s in sorted(tiles, key=lambda s: s["n_gaussians"])]
@@ -800,7 +749,6 @@ def e8_figure(agg, out):
     bx.set_ylabel("GPU ms per frame (median)", fontsize=8, color=MUTED)
     bx.set_title("(b) speed: dof16 solid, mbcam48 dashed" + (", x = OOM" if oom_drawn else ""), fontsize=9, color=INK)
     _style_axes(bx)
-    # one shared legend below both panels (bars and lines use the same colour per method)
     hl = {}
     for a_ in (ax, bx):
         for h, lab in zip(*a_.get_legend_handles_labels()):
@@ -813,6 +761,9 @@ def e8_figure(agg, out):
     return p
 
 
+# ------------------------------------------------------------------------------
+# Command line
+# ------------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -1,47 +1,13 @@
-"""T3b: multi-layer (stacked Gaussian) depth-of-field bias experiment (plan v2 Sec. 4.1, item B).
+"""[Analysis: correlated visibility (Fig. 1 / per-class property)] Stacked-Gaussian experiment.
 
-A stack of N screen-space Gaussians (distinct colours, front to back, white background)
-lies in front of the focal plane with circle of confusion c. Two geometries: all layers
-exactly coincident, or each layer shifted laterally by 0.5 sigma w.r.t. the previous one.
+A stack of overlapping Gaussians in front of the focal plane, rendered by the
+analytic reference, SCPS (R = 1/2/4), v1 moment matching and per-point offsets.
+Shows that independent blurring is too opaque and SCPS is unbiased. Writes results/multilayer.
 
-Reference (no Monte Carlo splatting)
-  For each of n_lens (default 2048, scrambled Sobol) lens samples a, every layer k is
-  moved to its own thin-lens position mu_k + f a (1/z_f - 1/z_k); the per-pixel layer
-  opacity is GPS's analytic pinhole coverage P_k = 1 - exp(-Lambda_k) (pixel-integrated
-  -ln(1 - alpha G), 16-px tile 3-sigma bounds, 1/255 corner cutoff: what pinhole GPS
-  converges to), and the layers are alpha-composited analytically front to back:
-      I_a = sum_k col_k P_k prod_{j<k} (1 - P_j) + bg prod_k (1 - P_k).
-  The reference is the average of I_a over the lens samples. (ref_3dgs, the same with
-  alpha sampled at pixel centres as in 3DGS, is reported for information.)
-
-Methods
-  moment            plan v1 "ours": per-Gaussian moment-matched blur, mass-conserving alpha_b,
-                    scaled cutoff, then GPS. Converged value = closed-form expectation
-                    (layers are independent Poisson processes), MC run for convergence.
-  per_point_offset  every GPS point gets its own lens sample. Closed form likewise
-                    (Poisson thinning: Lambda_k averaged over the lens).
-  interleaved_R1    one shared lens sample per frame (= "shared")
-  interleaved_R2    plan v2, 2x2 classes
-  interleaved_R4    plan v2, 4x4 classes
-  The interleaved estimators have no closed form here: they are measured by Monte Carlo
-  (prototype/gps_proto.render_frame_chunks) until >= max_frames or the RMS standard error
-  of the mean image falls below 1e-3.
-
-Metrics (render-buffer resolution, RGB, whole image unless stated)
-  rmse_conv     converged RMSE vs reference (closed form for moment/ppo, MC for interleaved)
-  rmse_mc       RMSE of the MC running mean at the final frame count
-  se            RMS standard error of that mean;  rmse_debiased = sqrt(max(rmse_mc^2 - se^2, 0))
-  mass_ratio    sum of opacity / sum of reference opacity over the foreground crop
-                (bounding box of reference opacity > 1/255)
-  psnr{4,16,64} expected PSNR of a 4/16/64-frame average (mean MSE over disjoint blocks),
-                at output resolution (2x2 box filter of the render buffer, GPS ss=2) and
-                at buffer resolution (_buf)
-
-Outputs (--out, default results/multilayer): table.csv, table.md, summary.json,
-profiles_*.png, convergence.png.
-
-Run:  python prototype/test_multilayer.py [--max-frames 20000] [--n-lens 2048] [--quick]
+Usage:
+    python prototype/test_multilayer.py --out results/multilayer
 """
+
 from __future__ import annotations
 
 import argparse
@@ -57,8 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "reference"))
 
-from dof_footprint import ALPHA_CUTOFF, blur_footprint  # noqa: E402
-from gps_proto import (  # noqa: E402
+from dof_footprint import ALPHA_CUTOFF, blur_footprint
+from gps_proto import (
     TILE,
     TRUNC_STD,
     Gaussian2D,
@@ -69,7 +35,7 @@ from gps_proto import (  # noqa: E402
     render_frame_chunks,
     unpack_rgb,
 )
-from lens_sampling import disc_samples  # noqa: E402
+from lens_sampling import disc_samples
 
 METHODS = ["moment", "per_point_offset", "interleaved_R1", "interleaved_R2", "interleaved_R4"]
 LABELS = {
@@ -86,9 +52,9 @@ COLOURS = np.array([
 BG = np.array([1.0, 1.0, 1.0])
 F_PX = 1000.0
 Z_F = 1.0
-APERTURE = 0.01            # world units -> f * A = 10 px
+APERTURE = 0.01
 Z_FAR = 2.0
-LAYER_DZ = 1e-3            # relative depth spacing of the layers
+LAYER_DZ = 1e-3
 
 
 def quantised(col):
@@ -98,7 +64,7 @@ def quantised(col):
 
 def make_scene(N, alpha, geom, c, sigma):
     """Splats, image size and camera for one configuration."""
-    z0 = 1.0 / (c / (F_PX * APERTURE) + 1.0 / Z_F)       # c = f A (1/z0 - 1/z_f), in front of focus
+    z0 = 1.0 / (c / (F_PX * APERTURE) + 1.0 / Z_F)
     step = 0.5 * sigma if geom == "offset" else 0.0
     spread = step * (N - 1) / 2
     size = int(np.ceil(2 * (c + 4 * sigma + spread) + 8))
@@ -114,13 +80,7 @@ def make_scene(N, alpha, geom, c, sigma):
     return splats, size, cam
 
 
-# ---------------------------------------------------------------------------
-# analytic GPS coverage on a window that follows the (shifted) mean
-# ---------------------------------------------------------------------------
 def coverage_batch(means, cov, alpha, cutoff, size, sub=8):
-    """Lambda (B, size, size): expected accepted points per pixel of a pinhole GPS Gaussian
-    for a batch of means (B, 2). Same quadrature/bounds/cutoff as gps_proto.expected_intensity,
-    evaluated only inside a window that contains the cutoff ellipse."""
     B = means.shape[0]
     sd = np.sqrt(np.diag(cov))
     half = int(np.ceil(np.sqrt(2 * np.log(255.0)) * sd.max() + 2))
@@ -128,7 +88,7 @@ def coverage_batch(means, cov, alpha, cutoff, size, sub=8):
     dx, dy = np.meshgrid(d, d)
     dx, dy = dx.ravel(), dy.ravel()
     ix = np.floor(means[:, 0]).astype(np.int64)[:, None] + dx[None]
-    iy = np.floor(means[:, 1]).astype(np.int64)[:, None] + dy[None]          # (B, w)
+    iy = np.floor(means[:, 1]).astype(np.int64)[:, None] + dy[None]
     mx = means[:, 0:1]
     my = means[:, 1:2]
     inv = np.linalg.inv(cov)
@@ -140,7 +100,6 @@ def coverage_batch(means, cov, alpha, cutoff, size, sub=8):
     m = inv[0, 0] * X * X + 2 * inv[0, 1] * X * Y + inv[1, 1] * Y * Y
     a = alpha * np.exp(-0.5 * m)
     lam = (-np.log1p(-np.minimum(a, 1 - 1e-12))).mean(-1)
-    # acceptance (as gps_proto._accept): buffer, tile-aligned 3-sigma rectangle, corner cutoff
     ex = np.ceil(TRUNC_STD * sd[0])
     ey = np.ceil(TRUNC_STD * sd[1])
     keep = (ix >= 0) & (ix < size) & (iy >= 0) & (iy < size)
@@ -215,9 +174,6 @@ def analytic_images(splats, size, cam, n_lens, sub=8, batch=128, seed=0):
             "moment": (mom, mom_op), "per_point_offset": (ppo, ppo_op)}
 
 
-# ---------------------------------------------------------------------------
-# Monte Carlo
-# ---------------------------------------------------------------------------
 def box2(img):
     H, W = img.shape[-3], img.shape[-2]
     return img.reshape(img.shape[:-3] + (H // 2, 2, W // 2, 2, 3)).mean(axis=(-4, -2))
@@ -230,7 +186,7 @@ def run_mc(splats, size, cam, method, ref, max_frames, min_frames, se_target, se
     s2 = np.zeros((size, size, 3))
     hit = np.zeros((size, size))
     ref_lo = box2(ref)
-    blocks = {b: [0.0, 0, 0.0] for b in (4, 16, 64)}   # sum MSE out-res, count, sum MSE buf-res
+    blocks = {b: [0.0, 0, 0.0] for b in (4, 16, 64)}
     curve = []
     checkpoints = set([2 ** k for k in range(0, 20)])
     n = 0
@@ -272,9 +228,6 @@ def run_mc(splats, size, cam, method, ref, max_frames, min_frames, se_target, se
             "rmse_debiased": float(np.sqrt(max(rmse ** 2 - se ** 2, 0.0))), "curve": curve, **psnr}
 
 
-# ---------------------------------------------------------------------------
-# plots
-# ---------------------------------------------------------------------------
 STYLES = {
     "ref": dict(color="k", lw=2.6),
     "moment": dict(color="C3", lw=1.5),
@@ -400,7 +353,6 @@ def run_one(job):
             "floors": floors, "log": log}
 
 
-# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="results/multilayer")
@@ -439,11 +391,11 @@ def main():
         return write_reports(load_rows(os.path.join(args.out, "table.csv")), old["extras"], args,
                              time.time() - old["seconds"])
     if args.only:
-        name = lambda c: f"N{c[0]}_alpha{c[1]}_{c[2]}_c{c[3]}_sigma{c[4]}"  # noqa: E731
+        name = lambda c: f"N{c[0]}_alpha{c[1]}_{c[2]}_c{c[3]}_sigma{c[4]}"
         configs = [c for c in configs if name(c) in args.only]
         conv_cfgs = configs
     import gps_numerics
-    gps_numerics.li2_inv_fast(0.5)        # build the Li2^-1 table once before forking
+    gps_numerics.li2_inv_fast(0.5)
 
     jobs = [(ci, cfg, args, cfg in profile_cfgs, cfg in set(conv_cfgs)) for ci, cfg in enumerate(configs)]
     rows, curves, floors, extras = [], {}, {}, {}
@@ -489,15 +441,12 @@ def load_rows(path):
 
 def write_reports(rows, extras, args, t0):
 
-    # ---------------- pass criteria ----------------
     by = {}
     for r in rows:
         by.setdefault((r["N"], r["alpha"], r["geometry"], r["c"], r["sigma"]), {})[r["method"]] = r
     inter = ["interleaved_R1", "interleaved_R2", "interleaved_R4"]
 
     def decreasing(r):
-        # checkpoints at least 2x apart in frames (the 4096 one is dropped when the run stopped
-        # before 8192 frames: two counts 6% apart differ only by noise)
         seq = [r["rmse_mc_16"], r["rmse_mc_256"]]
         if r["frames"] >= 8192:
             seq.append(r["rmse_mc_4096"])
@@ -508,9 +457,7 @@ def write_reports(rows, extras, args, t0):
     A_fail = [(k, m) for k, d in by.items() for m in inter if not (decreasing(d[m]) and d[m]["rmse_mc"] < 2e-3)]
     A_fail_debiased = [(k, m) for k, d in by.items() for m in inter
                        if not (decreasing(d[m]) and d[m]["rmse_debiased"] < 2e-3)]
-    r1 = lambda d: d["interleaved_R1"]["rmse_mc"]  # noqa: E731  residual of the unbiased estimator
-    # B: v1 too opaque everywhere and its RMSE stays at its closed-form floor, which lies above
-    #    the residual of the unbiased estimator
+    r1 = lambda d: d["interleaved_R1"]["rmse_mc"]
     B_fail = [k for k, d in by.items()
               if not (d["moment"]["mass_ratio"] > 1.05
                       and d["moment"]["rmse_mc"] >= 0.9 * d["moment"]["rmse_conv"]
@@ -519,15 +466,11 @@ def write_reports(rows, extras, args, t0):
                      if not (d["moment"]["mass_ratio"] > 1.05 and d["moment"]["rmse_conv"] > 2e-3
                              and d["moment"]["rmse_mc"] >= 0.9 * d["moment"]["rmse_conv"])]
     B_mass_fail = [k for k, d in by.items() if not d["moment"]["mass_ratio"] > 1.05]
-    # C: per-point offset biased: too opaque everywhere and converged RMSE above the R=1 residual
     C_fail = [k for k, d in by.items()
               if not (d["per_point_offset"]["mass_ratio"] > 1.05 and d["per_point_offset"]["rmse_conv"] > r1(d))]
     C_strict_fail = [k for k, d in by.items()
                      if not (d["per_point_offset"]["rmse_conv"] > 2e-3
                              and d["per_point_offset"]["rmse_conv"] > 3 * d["interleaved_R1"]["rmse_debiased"])]
-    # D: R=2/4 converge to the same RMSE as R=1. Per configuration the debiased RMSE is
-    #    dominated by MC noise at se ~ 1e-3, so the primary test pools the bias^2 estimate
-    #    (rmse_mc^2 - se^2) over all configurations, and requires R=2/4 < 2e-3 everywhere like R=1.
     pooled = {}
     for m in inter:
         ex = np.array([d[m]["rmse_mc"] ** 2 - d[m]["se"] ** 2 for d in by.values()])
@@ -552,7 +495,7 @@ def write_reports(rows, extras, args, t0):
         "C_strict_rmse_above_2e-3_and_3x_R1": not C_strict_fail,
         "D_strict_per_config_debiased_within_5e-4": not D_strict_fail,
     }
-    fmt = lambda L: [list(x) if not isinstance(x[0], tuple) else [list(x[0]), x[1]] for x in L]  # noqa: E731
+    fmt = lambda L: [list(x) if not isinstance(x[0], tuple) else [list(x[0]), x[1]] for x in L]
     agg = {}
     for m in METHODS:
         rs = [d[m] for d in by.values()]
@@ -600,7 +543,6 @@ def write_reports(rows, extras, args, t0):
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
 
-    # ---------------- markdown ----------------
     short = {"moment": "v1 moment", "per_point_offset": "per-point", "interleaved_R1": "R=1",
              "interleaved_R2": "R=2", "interleaved_R4": "R=4"}
     md = ["# T3b: multi-layer DoF bias (results/multilayer)", "",

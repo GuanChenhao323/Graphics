@@ -1,23 +1,13 @@
-"""Reference renderer: thin-lens depth of field and shutter motion blur as the
-average of many *pinhole* 3DGS renders (no approximation beyond Monte Carlo).
+"""[Reference: 3DGS accumulation buffer] Ground-truth depth of field and motion blur.
 
-    I_DoF = 1/(pi A^2) * int_{|a|<=A} I_pinhole(lens offset a) da
-    I_MB  = int_0^1 I_pinhole(t) dt
+Averages many pinhole 3DGS renders over lens samples and shutter times
+(Monte Carlo only, no approximation). Its images are the reference of every metric.
 
-It consumes the same job file as the GPS headless renderer (see
-docs/headless_jobs.md), so both always see identical cameras and parameters.
-
+Usage:
     python reference/render_reference.py --jobs jobs.json --model-path <ply|3DGS dir> \
-        [--camera-path cameras.json] --width 1920 --out-dir out/ref [--samples 256] \
-        [--backend gsplat|numpy] [--sampler sobol|halton|random] [--checkpoints 64,256]
-
-Notes
-* The reference uses the exact thin lens (no CoC clamp) and lerp/slerp pose
-  interpolation over the shutter; GPS clamps the CoC/motion and moves Gaussians
-  linearly in screen space. Those differences are part of what we measure.
-* Averaging happens in the 3DGS colour space by default, which is what GPS's
-  stochastic transparency estimates. --linear-average averages in linear light.
+        --width 1920 --out-dir out/ref --samples 256 [--backend gsplat|numpy]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -31,7 +21,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from cameras import (  # noqa: E402
+from cameras import (
     gps_camera,
     interpolate_c2w,
     lens_camera,
@@ -39,12 +29,15 @@ from cameras import (  # noqa: E402
     pose_to_c2w,
     with_pose,
 )
-from image_io import linear_to_srgb, srgb_to_linear, write_image_set  # noqa: E402
-from lens_sampling import concentric_disc, disc_samples, shutter_samples, unit_square  # noqa: E402
-from ply_io import load_3dgs_ply  # noqa: E402
-from rasterize import make_backend  # noqa: E402
+from image_io import linear_to_srgb, srgb_to_linear, write_image_set
+from lens_sampling import concentric_disc, disc_samples, shutter_samples, unit_square
+from ply_io import load_3dgs_ply
+from rasterize import make_backend
 
 
+# ------------------------------------------------------------------------------
+# Lens / shutter sampling of one job
+# ------------------------------------------------------------------------------
 def job_effects(job):
     dof = job.get("dof") or {}
     if dof and ("aperture_radius" not in dof or "focus_distance" not in dof):
@@ -93,6 +86,9 @@ def open_c2w(job, cams, cam_close):
     return cam_close.c2w
 
 
+# ------------------------------------------------------------------------------
+# Accumulation buffer: average of pinhole renders
+# ------------------------------------------------------------------------------
 def render_job(scene, backend, job, cams, width, n_samples, sampler="sobol", seed=0, batch=16,
                checkpoints=(), linear_average=False, background=(0.0, 0.0, 0.0), log=print):
     cam = job_camera(job, cams, width)
@@ -114,7 +110,6 @@ def render_job(scene, backend, job, cams, width, n_samples, sampler="sobol", see
     done = 0
     t0 = time.time()
     while done < len(ts):
-        # Gaussians move with t only for object motion; otherwise batch many views per call.
         step = 1 if obj else batch
         if ck:
             nxt = next((c for c in ck if c > done), len(ts))

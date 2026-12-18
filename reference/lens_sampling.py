@@ -1,8 +1,5 @@
-"""Low-discrepancy samples on the lens disc and the shutter interval.
+"""[Reference] Low-discrepancy samples on the lens disc and the shutter interval."""
 
-Shared by the reference renderers (reference/) and the prototype experiments
-(prototype/test_bias.py) so that both integrate the thin-lens image the same way.
-"""
 from __future__ import annotations
 
 import numpy as np
@@ -23,8 +20,7 @@ def unit_square(n: int, method: str = "sobol", seed: int = 0) -> np.ndarray:
 
 
 def concentric_disc(u: np.ndarray) -> np.ndarray:
-    """Shirley-Chiu concentric mapping [0,1)^2 -> unit disc (area preserving,
-    keeps the stratification of the input points)."""
+    """Shirley-Chiu concentric mapping [0,1)^2 -> unit disc (area preserving, keeps the stratification of the input points)."""
     a = 2.0 * u[:, 0] - 1.0
     b = 2.0 * u[:, 1] - 1.0
     r = np.where(np.abs(a) > np.abs(b), a, b)

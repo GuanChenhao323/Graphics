@@ -1,111 +1,159 @@
-# gps-dof — Depth of Field & Motion Blur for Gaussian Point Splatting
+# SCPS: Subpixel-Consistent Point Splatting for Depth of Field and Motion Blur
 
-CG 期末项目（5 人组）：在 SIGGRAPH 2026 的 [Gaussian Point Splatting](https://github.com/JorisAR/gaussian-point-splatting)（GPS，无排序随机点溅射）上实现**实时薄透镜景深与快门运动模糊**。每个高斯的屏幕足迹被替换为“与弥散圆/运动轨迹卷积后”的矩匹配高斯 (Σ_b, μ_b, α_b)，再交给 GPS 原封不动的泊松不透明度修正与采样。
+**CG 2609 course project, Group 3** — Chenhao Guan, Ruihan Su, Xiayan Lyu, Junzhe Yin, Xun Liu
 
-Final project for a graduate computer-graphics course: thin-lens depth of field and
-shutter motion blur for GPS. Each Gaussian's screen footprint is replaced by its
-moment-matched blurred version (Σ_b = Σ + c²/4·I + d dᵀ/12, α_b = α·√(det Σ / det Σ_b)),
-which GPS's unchanged Poisson opacity correction then renders without bias in opacity mass.
+[Code map](docs/CODE_MAP.md) | [Method notes](docs/math.md) | [Results](results/) | [Scenes (release v1.0.0)](https://github.com/Seprayanh/CG2609code/releases/tag/v1.0.0)
 
-> **方案 v2（2026-10-26 起执行）：[`docs/plan_v2_interleaved.md`](docs/plan_v2_interleaved.md)** — 主线方法改为交错镜头/快门采样（无偏），逐高斯矩匹配降为基线。
->
-> Method and findings: [`docs/math.md`](docs/math.md) · progress and corrections to the plan:
-> [`docs/progress_log.md`](docs/progress_log.md) · GPS code notes: [`docs/gps_notes.md`](docs/gps_notes.md)
+![SCPS overview](assets/overview.jpg)
 
-## Status (2026-10-27, A100 server — details in [`docs/daily/2026-10-26.md`](docs/daily/2026-10-26.md), [`docs/daily/2026-10-27.md`](docs/daily/2026-10-27.md))
+Depth of field and motion blur need radiance integrated over the lens and the shutter interval.
+Efficient single-pass methods blur every Gaussian independently before compositing, which replaces
+the expectation of a product of transmittances with the product of expectations: overlapping
+foreground Gaussians become too opaque, and more samples do not remove this bias.
+**SCPS** is an unbiased, sorting-free stochastic renderer built on Gaussian Point Splatting (GPS).
+It assigns a shared lens sample and shutter time to each interleaved **subpixel class**, resolves the
+circular dependency between a point's camera sample and its destination with **class-consistent
+candidate filtering**, and keeps the cost low with **shared-Σ early screening** and
+**multi-draw warp compaction**. Frames are accumulated over time.
 
-| | | |
+## Environment Setup
+
+```bash
+git clone --recursive https://github.com/Seprayanh/CG2609code.git
+cd CG2609code
+
+conda env create -f environment.yml          # Python 3.10, CUDA 12.4 toolchain, CMake, GCC 12, torch 2.4.1+cu124
+conda activate scps
+export CUDA_HOME=$CONDA_PREFIX
+python -c "from gsplat.cuda._backend import _C"   # builds gsplat's CUDA extension once (~3-5 min)
+
+# renderer: upstream GPS (submodule) + patches/ -> build/gps/build/gps_headless
+scripts/apply_patches.sh
+CUDA_ARCHS=80 scripts/build_gps.sh           # 80 = A100, 86 = RTX 30xx, 89 = RTX 40xx; --viewer adds the GUI
+```
+
+`scripts/install.sh` runs all of the above plus the data download and the CPU checks in one command.
+
+| Component | Version | Where it is set |
 |---|---|---|
-| T1 build + timing | **PASS**: nvcc build OK; bicycle 1920×1276, 2×2 SS: 5.45 ms/frame (A100); GPS vs gsplat pinhole 36.4 dB | `results/week1/t1/` |
-| T2 reference convergence | **PASS**: PSNR(N=64 vs 256) 43.3–59.0 dB on all 12 DoF references | `results/week1/t4/ref_convergence/` |
-| T3 prototype bias experiment (CPU) | **PASS** (revised criteria, see below) | `results/bias/` |
-| T4 CUDA DoF (v1 moment matching) | speed **PASS** (DoF/pinhole 0.92–1.06); quality: 31.6 / 29.3 / 26.8 dB at CoC 4/8/16 px, **systematic bias** from per-Gaussian blur of stacked opaque Gaussians — resolved by plan v2 (below); v1 is now the DOF-GS-style baseline | `results/week1/` |
-| CUDA patches (DoF, motion blur, GUI, headless runner) | compiled with nvcc 12.9 (sm_80); headless runner verified on GPU; viewer not built (no display) | `patches/` |
-| Motion blur (camera, object) | speed PASS (0.95–1.03× pinhole); quality 26.5 / 22.8 dB (camera 16 / 48 px), 33.2 dB (object) — same stacked-opacity bias as DoF, stronger. A **shared shutter sample per frame** (emulated with plain GPS) reaches 35–38 dB at 64 frames | `results/mb_ablation/` |
-| Ablations (no DoF) | scaled cutoff keeps brightness (fixed 1/255: 8× darker bias); K=1 2× slower; occlusion culling slower on A100 | `results/mb_ablation/summary.md` |
-| Scaling (pinhole vs motion blur) | 2.5 M – 98 M Gaussians: 5.3 → 13.6 ms (A100, 1080p, 2×2 SS), motion blur ≤ +7 % | `results/scaling_mb/` |
-| Shared-sample estimator (one lens/shutter sample per frame, plain GPS + patch 0006) | 64 frames: 36.0–36.5 dB for every DoF / camera-MB setting (current scheme 22.8–31.6 dB); strong ghosting at 4 frames — motivates a stratified hybrid, see daily notes Sec. 17 | `results/shared_sample/`, `eval/tools/shared_sample.py` |
-| **Plan v2: interleaved lens/shutter sampling** (patches 0007+0008) | E0 parity PASS (−0.07/−0.01 dB); E1 quality PASS (R=2: 35.7–36.3 dB at 64 frames, independent of blur); 0007 had a 65–70 % frame-time regression (register pressure) → 0008 splits kernels per mode (pinhole back to 51 registers, 1.000× patch 0006 ✅); **R=2 still 1.5–2.0× pinhole (criterion 1.3) — warp divergence in the accept loop**, see `results/perf0008/`; frame-indexed LD sampling +0.1–0.4 dB at 64 frames; **E3: foreground crops R=2 35–37 dB vs moment 10–19 dB and DOF-GS 13–20 dB** | `patches/0008-*`, `docs/math.md` §11, `results/e0`–`e3`, `results/perf0008` |
-| T3b stacked-Gaussian prototype (CPU, 72 configs) | interleaved R=1/2/4: mass ratio 0.99–1.01, RMSE at noise floor (unbiased); v1 moment matching 1.05–2.65× too opaque; per-point offset 1.2–4.5× | `results/multilayer/` |
-| E0–E4 experiment pipeline | `methods:` fan-out, crop metrics, per-method plots, `scripts/run_e0_e1.sh` / `run_e3_e4.sh` — E0–E3 done; E4 waits for the R=2 speed fix | `eval/configs/e*_*.yaml` |
+| OS / GPU | Linux, NVIDIA GPU with compute capability ≥ 7.5, driver ≥ 535 | — |
+| Python | 3.10 | `environment.yml` |
+| CUDA toolkit (nvcc) | 12.4 from conda-forge (12.0–12.9 work) | `environment.yml` |
+| CMake / GCC | ≥ 3.27 / 12 (GCC ≤ 13 for nvcc 12.x) | `environment.yml` |
+| PyTorch / torchvision | 2.4.1 / 0.19.1, CUDA 12.4 wheels | `environment.yml`, `constraints.txt` |
+| gsplat | 1.5.3 (reference renderer, 3DGS pinhole) | `requirements.txt` |
+| NumPy | 1.x (`numpy<2`): the combination torch 2.4 / gsplat 1.5 / lpips was only tested with NumPy 1 | `requirements.txt` |
+| SciPy, scikit-image, Matplotlib, PyYAML, imageio, Pillow, lpips, flip-evaluator, remotezip | latest compatible | `requirements.txt` |
 
-T3 in one paragraph: our method conserves opacity mass (0.980–0.997 of the analytic
-value in 21 configurations); per-point lens offsets (classic stochastic rasterisation)
-are too opaque, increasingly with α (×1.59 at α = 1, c = 8 px) — the Jensen bias;
-blowing up Σ without correcting α is off by ×1.4–211; GPS's fixed 1/255 cutoff erases
-strongly blurred small Gaussians, so the patch scales it by α_b/α. Moment matching
-does have a shape error (soft bokeh), so per-point offsets still win on whole-image RMSE
-in 7/21 low-α cases; the exact-disc variant (plan Sec. 5.4) is best in all 21.
+`constraints.txt` keeps pip from replacing the CUDA 12.4 build of torch when it installs lpips.
+The experiments were run on an NVIDIA A100 (driver 535) with Python 3.10, torch 2.4.1+cu124,
+torchvision 0.19.1 and gsplat 1.5.3.
+Without conda: install CUDA ≥ 12.0, CMake ≥ 3.27 and GCC ≤ 13, then
+`pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu124`
+and `pip install -r requirements.txt -c constraints.txt`.
 
-![profiles](results/bias/profiles_sigma1.1_alpha1.0_c8.png)
+## Data Preparation
 
-## Quick start
-
-### Anything without a GPU
+The experiments use the official pretrained 3DGS models (Kerbl et al. 2023):
+**bicycle** (Mip-NeRF 360, 6,131,954 Gaussians) and **truck** (Tanks and Temples, 2,541,226 Gaussians).
 
 ```bash
-git clone --recursive https://github.com/GuanChenhao323/Graphics.git && cd Graphics
-pip install numpy scipy matplotlib pyyaml scikit-image pillow imageio
-scripts/check_cpu.sh            # unit tests, CUDA syntax check (needs clang++), prototype, quick T3
-scripts/check_cpu.sh --full     # regenerates results/proto and results/bias (~4 min)
+python scripts/fetch_scenes.py bicycle truck     # -> data/models/{bicycle,truck}, checked against data/SHA256SUMS
 ```
 
-### On the GPU server
+The script downloads `bicycle.zip` / `truck.zip` from release v1.0.0 (private repository: run
+`gh auth login` first) and falls back to the official Inria archive. The 25 M–98 M Gaussian scenes of
+the scaling study are built from bicycle by `eval/tools/replicate_scene.py` (done by `scripts/run_scaling.sh`).
 
-```bash
-scripts/setup_envs.sh                          # conda envs: gps (CUDA 12.6 + CMake), gpsref (torch + gsplat)
-scripts/download_scenes.sh bicycle truck       # pretrained 3DGS models -> data/models/
-conda activate gps    && scripts/build_gps.sh  # -> build/gps/build/gps_headless (add --viewer for the GUI)
-conda activate gpsref && scripts/run_week1.sh  # T1, T2, T4 -> results/week1/report.md
-python eval/gpu_pick.py --list                 # GPUs are chosen by free memory, never more than 4
-```
+## Rendering
 
-Single experiments: `python eval/run_eval.py eval/configs/<config>.yaml` (configs and schema in
-[`eval/configs/README.md`](eval/configs/README.md)); job-file format in
-[`docs/headless_jobs.md`](docs/headless_jobs.md).
-
-### Interactive viewer (needs a display / VNC)
+**Interactive viewer** (needs a display):
 
 ```bash
 scripts/build_gps.sh --viewer
 build/gps/build/GaussianPointSplatting --model-path data/models/bicycle --dof 0.05 4.0
 ```
 
-Tab **Camera Effects**: aperture radius, focus distance, CoC clamp, camera motion blur
-(shutter fraction), object motion blur (AABB, amplitude, frequency, exposure), scaled-cutoff
-toggle, per-stage timings. `Esc` unlocks the mouse, **right-click** focuses on the clicked
-pixel. Extra flags: `--dof A z_f`, `--coc-max px`, `--camera-motion-blur s`,
-`--object-motion minx miny minz maxx maxy maxz ax ay az freq`, `--motion-max px`,
-`--fixed-alpha-cutoff`, `--profile-stages`. `--coc-max` / `--motion-max` default to 0 = no
-clamp (since patch 0010; they were 64 / 256).
+Tab *Camera Effects*: aperture, focus distance, camera / object motion blur, method (SCPS or v1
+moment matching), R, frame sampler, warp compaction. Right-click focuses on the clicked pixel.
 
-## Repository layout
+**Batch renderer** (used by every experiment):
 
-```
-third_party/gaussian-point-splatting/  upstream GPS (submodule, pinned 54d1308, never edited)
-patches/                               our changes as git format-patch series (0001 core, 0002 viewer,
-                                       0003 headless + CMake, 0004 Linux fix)
-scripts/                               apply/export patches, envs, download, build, CPU checks, week-1 runner
-prototype/                             NumPy GPS re-implementation, footprint formulas, T3 bias experiment
-reference/                             thin-lens / shutter reference renderer (gsplat; numpy for tests)
-eval/                                  job generation, metrics, driver, plots, baselines, configs, tools
-tests/                                 CPU tests, CUDA/Python parity, clang CUDA syntax check (stub headers)
-results/                               small committed results (bias tables, figures, validation JSON)
-docs/                                  math, GPS notes, job format, progress log, SSH-agent prompt
+```bash
+build/gps/build/gps_headless --model-path data/models/bicycle --jobs jobs.json --out-dir out
 ```
 
-Why submodule + patches: the upstream tree stays pristine and pinned, the diff is
-reviewable in `patches/`, and `scripts/apply_patches.sh` rebuilds `build/gps` (a git
-worktree with the patches applied via `git am`) in seconds. To change the renderer, edit and
-commit inside `build/gps`, then run `scripts/export_patches.sh`.
+Job format: `docs/headless_jobs.md`.
 
-## Acknowledgements
+## Evaluation
 
-* **Gaussian Point Splatting** — J. Rijsdijk, C. Peters, M. Weinmann, R. Marroquim, ACM TOG 45(4), SIGGRAPH 2026,
-  BSD 3-Clause. Our renderer is a patch set on top of their code.
-* **gsplat** (nerfstudio, Apache-2.0) for the reference renderer and the DOF-GS-style baseline.
-* **3D Gaussian Splatting** (Kerbl et al. 2023) pretrained scenes (Mip-NeRF 360, Tanks & Temples).
-* Classic stochastic rasterisation (McGuire et al. 2010; Laine et al. 2011) and stochastic
-  transparency (Enderton et al. 2010) as the theoretical background.
+The quality numbers of `results/e8/main_table.md` come from bicycle, cameras 0 / 50 / 100,
+1920 px, 2×2 supersampling, 64 accumulated frames, against an accumulation-buffer reference
+(256 lens samples for dof16, 128 shutter samples for mbcam48).
 
-License: BSD 3-Clause (see `LICENSE`); GPS keeps its own license.
+```bash
+scripts/verify_main_table.sh     # re-renders with the same config and seeds, compares with results/e8/quality/metrics.csv
+scripts/run_e8.sh                # full table: quality + speed (speed needs the tiled scenes, see run_scaling.sh)
+```
+
+`verify_main_table.sh` prints PSNR / SSIM / LPIPS / FLIP per camera and as the camera mean, next to
+the committed values, and writes `results/verify/main_table_check.md`. `scripts/pack_results.sh`
+packs the logs, metrics and images of a re-run into one archive.
+
+## Experiments
+
+| Experiment | Command | Results |
+|---|---|---|
+| Bicycle comparison table | `scripts/run_e8.sh` | `results/e8/main_table.md` |
+| Frame accumulation (64 / 256 / 1024 frames) | `scripts/run_ablation.sh frames` | `results/e8/quality_vs_frames.md` |
+| Ablation of R (1 / 2 / 4) and frame sampler | `scripts/run_ablation.sh r` | `results/e1/` |
+| Early screening + warp compaction | job field `interleave_compaction` | `results/perf0008/`, `results/perf0009/` |
+| Time to quality vs. accumulation buffer | `scripts/run_ablation.sh time` | `results/e9/` |
+| Scaling to 98.1 M Gaussians | `scripts/run_scaling.sh` | `results/e4/` |
+| Fig. 1: bias of independent blurring (CPU) | `python prototype/test_multilayer.py`, `python prototype/test_bias.py` | `results/multilayer/`, `results/bias/` |
+| CPU checks (no GPU) | `scripts/check_cpu.sh` | — |
+
+## Code Structure
+
+```
+patches/            our renderer changes on top of GPS (5 patches, one per module)
+third_party/        upstream Gaussian Point Splatting (git submodule, commit 54d1308)
+prototype/          NumPy prototypes of GPS / SCPS and the CPU bias experiments
+reference/          accumulation-buffer reference renderer and 3DGS pinhole (gsplat)
+eval/               job generation, driver, metrics, plots, configs and tools
+tests/              CPU tests, CUDA / Python parity, CUDA syntax check
+scripts/            install, build, data, experiments, verification
+results/            committed results (tables, metrics, figures)
+docs/               code map, method notes, job format
+```
+
+| Important file | Role |
+|---|---|
+| `src/dof/camera_effects.cuh` (patch 0001) | SCPS sampler, subpixel classes, class-consistent match, early screening, warp-compaction helpers |
+| `src/core/rendering/passes/gaussian_point_splatting.cu` (patch 0002) | SCPS preprocess and splat kernels, warp compaction, kernel selection |
+| `src/dof/headless_main.cu` (patch 0004) | batch renderer and frame accumulation |
+| `reference/render_reference.py` | accumulation-buffer reference |
+| `eval/run_eval.py`, `eval/make_jobs.py` | experiment driver and job generation |
+| `prototype/interleave.py`, `prototype/gps_proto.py` | Python twins of the CUDA code (checked bit for bit) |
+
+The full mapping from the overview figure to files and functions is in [docs/CODE_MAP.md](docs/CODE_MAP.md).
+
+## Citation
+
+```bibtex
+@misc{scps2026,
+  title  = {{SCPS}: Subpixel-Consistent Point Splatting for Depth of Field and Motion Blur},
+  author = {Guan, Chenhao and Su, Ruihan and Lyu, Xiayan and Yin, Junzhe and Liu, Xun},
+  note   = {CG 2609 course project},
+  year   = {2026}
+}
+```
+
+## Acknowledgement
+
+Our renderer is a patch set on **Gaussian Point Splatting** (J. Rijsdijk, C. Peters, M. Weinmann,
+R. Marroquim, ACM TOG 45(4), 2026; BSD 3-Clause). The reference renderer uses **gsplat**
+(nerfstudio, Apache-2.0). Scenes are the pretrained **3D Gaussian Splatting** models (Kerbl et al. 2023)
+of Mip-NeRF 360 and Tanks and Temples. The repository layout follows ArtGS and GPS.
+
+License: BSD 3-Clause (`LICENSE`); GPS keeps its own license.

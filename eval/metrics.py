@@ -1,21 +1,10 @@
-"""Image metrics against a reference: PSNR, SSIM, LPIPS (optional), FLIP (optional).
+"""[Evaluation] Image metrics against the reference: PSNR, SSIM, LPIPS, FLIP, crop bias.
 
-Colour space. GPS (like 3DGS) blends in the 3DGS colour space and its stochastic
-estimate converges to the average of 3DGS renders *in that space*; the reference
-therefore averages in the same space and metrics are computed there by default
-(``--space display``). ``--space linear`` converts both images with the sRGB
-EOTF first (only meaningful if the reference was rendered with
---linear-average). See docs/math.md, "Colour space".
-
-    python eval/metrics.py --ref out/ref/x.pfm --test out/gps/x.pfm
-    python eval/metrics.py --manifest runs/dof_bicycle/manifest.json --out runs/dof_bicycle/metrics.csv
-    python eval/metrics.py --ref r.pfm --test t.pfm --crop 390,900,1620,1260
-
-Manifest pairs with ``crops`` (config ``crops:``, see eval/configs/README.md) additionally
-get signed bias, RMSE, PSNR and the luminance (opacity-mass proxy) bias inside each crop:
-as columns ``crop_<name>_<metric>`` of metrics.csv and as one row per crop in
-metrics_crops.csv. Full-frame metrics are unchanged.
+Usage:
+    python eval/metrics.py --ref ref.pfm --test test.pfm [--crop x0,y0,x1,y1]
+    python eval/metrics.py --manifest runs/<run>/manifest.json --out runs/<run>/metrics.csv
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,10 +17,10 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
-from image_io import read_image, srgb_to_linear  # noqa: E402
+from image_io import read_image, srgb_to_linear
 
 _LPIPS = None
-DEFAULT_METHOD = "default"   # method label of configs without ``methods:`` (headless default)
+DEFAULT_METHOD = "default"
 
 
 def psnr(a, b, data_range=1.0):
@@ -72,6 +61,9 @@ def flip(a, b):
     return float(mean_err)
 
 
+# ------------------------------------------------------------------------------
+# Whole-image and crop metrics of one image pair
+# ------------------------------------------------------------------------------
 def compare(test, ref, space="display", use_lpips=True, use_flip=True):
     if test.shape != ref.shape:
         raise ValueError(f"shape mismatch {test.shape} vs {ref.shape}")
@@ -88,20 +80,11 @@ def compare(test, ref, space="display", use_lpips=True, use_flip=True):
     return out
 
 
-LUMA = np.array([0.2126, 0.7152, 0.0722])  # Rec.709
+LUMA = np.array([0.2126, 0.7152, 0.0722])
 
 
 def crop_metrics(test, ref, rect, space="display"):
-    """Error statistics inside rect = [x0, y0, x1, y1) (output pixels, top-down rows).
-
-    bias      mean signed error mean(test - ref) over pixels and channels (> 0: too bright)
-    rmse, psnr  as for the full frame, restricted to the crop
-    lum_bias  opacity-mass proxy: mean Rec.709 luminance of test minus that of ref. In the
-              E3 crops a defocused foreground lies over a brighter / darker background, so a
-              renderer that keeps the foreground too opaque shifts the crop's mean luminance
-              towards the foreground's; the sign depends on the scene, the magnitude is the
-              point (plan v2 Sec. 1 / 5 E3)
-    The rect is clipped to the image; an empty intersection raises ValueError."""
+    """Error statistics inside rect = [x0, y0, x1, y1) (output pixels, top-down rows)."""
     if test.shape != ref.shape:
         raise ValueError(f"shape mismatch {test.shape} vs {ref.shape}")
     h, w = ref.shape[:2]
@@ -129,13 +112,11 @@ def _echo(g, key):
     return s.get(key) if isinstance(s, dict) else None
 
 
+# ------------------------------------------------------------------------------
+# Batch evaluation of a run (manifest -> metrics.csv)
+# ------------------------------------------------------------------------------
 def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=True, crop_rows=None):
-    """One row per manifest pair with both images present.
-
-    Every row has a ``method`` column (``default`` for configs without ``methods:``). Pairs
-    with an ``expect`` block (method fan-out) are checked against the GPS JSON echo; the echoed
-    values go to ``method_echo`` / ``interleave_echo`` and a mismatch is reported (a GPS binary
-    without patch 0007 ignores the fields and would render every method identically)."""
+    """One row per manifest pair with both images present."""
     with open(manifest_path) as f:
         man = json.load(f)
     rows = []
@@ -143,7 +124,6 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
     for e in man["pairs"]:
         tp, rp = e["test"], e["ref"]
         if not (os.path.exists(tp) and os.path.exists(rp)):
-            # speed runs (``timing_rows``) render no reference: GPS timing without image metrics
             gj = os.path.splitext(tp)[0] + ".json"
             if man.get("timing_rows") and os.path.exists(gj):
                 row = dict(e.get("meta", {}))
@@ -159,7 +139,6 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
         row.setdefault("method", DEFAULT_METHOD)
         row.update({"test": os.path.basename(tp), "ref": os.path.basename(rp)})
         row.update(m)
-        # crop regions (E3): wide columns crop_<name>_<metric> here, long rows in crop_rows
         for c in e.get("crops") or []:
             cm = crop_metrics(timg, rimg, c["rect"], space)
             for k in ("bias", "rmse", "psnr", "lum_bias"):
@@ -175,7 +154,7 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
             with open(gps_json) as f:
                 g = json.load(f)
             _gps_timing(row, g)
-            if _echo(g, "frame_sampler") is not None:   # patch 0008 report field
+            if _echo(g, "frame_sampler") is not None:
                 row["frame_sampler"] = _echo(g, "frame_sampler")
             exp = e.get("expect")
             if exp:
@@ -190,10 +169,9 @@ def evaluate_manifest(manifest_path, space="display", use_lpips=True, use_flip=T
                 if missing and "missing" not in warned:
                     warned.add("missing")
                     print(f"WARNING: {os.path.basename(gps_json)} does not echo {missing}: is gps_headless "
-                          "built with patch 0007 (method / interleave) and 0008 (frame_sampler)? "
+                          "built from the current renderer patches? "
                           "(methods may all have rendered the default)")
         rows.append(row)
-    # gsplat timing jobs (E8, eval/tools/time_gsplat.py): speed only, quality columns empty
     for t in man.get("timings") or []:
         if not os.path.exists(t["json"]):
             continue

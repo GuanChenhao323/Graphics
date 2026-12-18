@@ -16,7 +16,7 @@ fine too.
       "camera": {"position": [..], "rotation": [[..],[..],[..]]},   // optional pose override (3DGS convention)
       "frames": 16,                             // progressive frames averaged into the output
       "warmup_frames": 4,                       // rendered first, not averaged, not timed
-      "seed": 7,                                // decorrelates jobs; also seeds the "ld*" run offsets / jitter (patch 0008)
+      "seed": 7,                                // decorrelates jobs; also seeds the "ld*" run offsets / jitter
       "supersampling_factor": 2,
       "occlusion_culling": false,
       "hierarchical_culling": true,
@@ -29,17 +29,17 @@ fine too.
 
       "dof": {"aperture_radius": 0.05,          // thin-lens radius A, world units
               "focus_distance": 4.0,            // z_f, view depth of the focal plane
-              "coc_max_px": 0},                 // CoC clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default (0 since 0010)
+              "coc_max_px": 0},                 // CoC clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default
       "motion": {
         "shutter_open_camera_index": 3,         // or "shutter_open_camera": {"position":..,"rotation":..}
         "object": {"aabb_min": [..], "aabb_max": [..],        // Gaussians whose stored mean is inside move
                    "offset_open": [..], "offset_close": [0,0,0]},
-        "motion_max_px": 0                      // screen motion clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default (0 since 0010)
+        "motion_max_px": 0                      // screen motion clamp in output pixels (GPS only); <= 0 / null = no clamp; absent = run default
       },
-      "method": "interleaved",                  // plan v2 (patch 0007): "interleaved" | "moment"; optional
-      "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional (default 2 since 0008)
-      "frame_sampler": "ld_fixed_jitter",       // patch 0008: "ld_fixed_jitter" (default) | "ld" | "random" (= 0007); optional
-      "interleave_compaction": true,            // patch 0009: warp-compacted R >= 2 splat (default) | false = 0008 loop; optional
+      "method": "interleaved",                  // "interleaved" | "moment"; optional
+      "interleave": 2,                          // R in {1, 2, 4}, only with "interleaved"; optional
+      "frame_sampler": "ld_fixed_jitter",       // "ld_fixed_jitter" (default) | "ld" | "random" ; optional
+      "interleave_compaction": true,            // warp-compacted R >= 2 splat (default) | false = per-lane loop; optional
       "reference": {"samples": 256}             // used by render_reference.py only
     }
   ]
@@ -59,16 +59,15 @@ Semantics
   once from camera 0, the field of view from each job's camera (GPS's rule).
 * Under motion blur GPS bypasses BVH culling; the JSON report's `hierarchical_culling` is the
   effective value.
-* `method` / `interleave` (plan v2, `docs/plan_v2_interleaved.md` Sec. 2 and 4.1) select how
+* `method` / `interleave` select how
   `dof` / `motion` are rendered: `"interleaved"` = interleaved lens/shutter sampling with
-  R^2 samples per frame (`interleave` R = 1 is the shared-sample estimator, default R = 2
-  since patch 0008, R = 4 with patch 0007);
+  R^2 samples per frame (`interleave` R = 1 is the shared-sample estimator, default R = 2);
   `"moment"` = the v1 per-Gaussian moment-matched blur (baseline; `interleave` must be
   absent). Both fields are optional: a job without them uses the headless default
-  (interleaved, R = 2 with patch 0008, R = 4 with 0007 alone; the v1 path before 0007). They have no
+  (SCPS, R = 2). They have no
   effect on a job without `dof` / `motion`. The GPS per-job JSON echoes both values;
   `eval/metrics.py` copies the echo into `method_echo` / `interleave_echo` and warns when
-  the echo is missing or differs from the job (binary without patch 0007).
+  the echo is missing or differs from the job (outdated binary).
   `eval/make_jobs.py` writes these fields only for configs with a `methods:` list
   (`eval/configs/README.md`); older configs produce byte-identical job files.
   `reference/render_reference.py` ignores both (the reference is method independent).
@@ -92,30 +91,30 @@ python reference/render_reference.py --jobs runs/x/jobs_ref.json --model-path da
 Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's field of view.
 
 
-## Plan v2 fields (patch 0007)
+## SCPS fields
 
 - `"method": "interleaved" | "moment"` — default `interleaved`. `moment` is the v1 per-Gaussian moment-matching baseline.
-- `"interleave": 1 | 2 | 4` — class pattern size R (default 2 since patch 0008; 4 with patch 0007). Other values are rejected and the job is skipped. Not allowed together with `"method": "moment"`.
+- `"interleave": 1 | 2 | 4` — class pattern size R. Other values are rejected and the job is skipped. Not allowed together with `"method": "moment"`.
 - `occlusion_culling` now **defaults to false** whenever the job has a `dof` or motion block (it was always on before). Jobs that set it explicitly are unaffected.
 - Report fields added: `method`, `interleave`, `frame_method`, `frame_interleave`, `frame_seeds` (seed of `make_samples` per averaged frame); `effects` and `run_summary.json` also carry `method`/`interleave`.
 - Under DoF the BVH hierarchical culling is bypassed (the sheared lens frusta do not form a frustum); the report's `hierarchical_culling` shows the effective value.
 
-## Patch 0008 fields
+## Frame sampler
 
 - Default R is 2 (`interleave` absent, `--interleave` not given).
 - `"frame_sampler": "ld_fixed_jitter" | "ld" | "random"` — how the R^2 lens / shutter samples change from frame to frame (`--frame-sampler` sets the default for all jobs; default `ld_fixed_jitter`). Unknown values are rejected and the job is skipped. Only interleaved jobs use it.
-  - `random` reproduces patch 0007 bit for bit: every frame draws its own Cranley–Patterson shift and shutter jitter from `splitmix64(frame_seed)`. Use it for the E0 cross-check against `shared_sample.py --sampler random`.
+  - `random`: every frame draws its own Cranley–Patterson shift and shutter jitter from `splitmix64(frame_seed)`. Use it for the E0 cross-check against `shared_sample.py --sampler random`.
   - `ld`: averaged frame `f = 0, 1, …, frames-1` (warm-up frames use `f = 0`) gets the CP shift `(sx, sy) = frac(f · (0.7548776662466927, 0.5698402909980532) + (ox, oy))` (R2 sequence) and the shutter strata `tt[k] = (k + o_f) / n`, `o_f = frac(f · 0.6180339887498949 + u_run)`; the within-cell lens jitter and the shutter permutation are still drawn from `splitmix64(frame_seed)` exactly as in `random`. The run offsets `(ox, oy, u_run)` are the first three `uniform()` of `splitmix64(uint32(seed))` with the job's `seed`.
   - `ld_fixed_jitter` (default): `ld`, but the within-cell lens jitter is fixed for the run (second splitmix64 stream with state `uint64(ox · 2^53)`), so the lens samples of a class form a shifted R2 sequence over frames. With plain `ld` the per-frame jitter keeps the lens samples i.i.d. across frames, so only the shutter dimension gains (`docs/math.md` Sec. 11.7).
 - Report fields added: `frame_sampler`, `frame_index` (per averaged frame, next to `frame_seeds`), `run_seed` (= `uint32(seed)`), `run_offsets` (`[ox, oy, u_run]`, doubles that round-trip exactly through the JSON); `effects` and `run_summary.json` also carry `frame_sampler`. `prototype/interleave.py::make_samples(R, aperture, frame_seeds[k], frame_index[k], run_offsets, frame_sampler)` replays every averaged frame bit for bit.
 - The viewer uses `f = settings.frame` and run offsets from a seed drawn at start-up (printed; `--sampler-seed N` fixes it).
 
-## Patch 0009 fields
+## Warp compaction
 
-- `"interleave_compaction": true | false` — default `true` (`--no-interleave-compaction` or `--interleave-compaction 0` sets the default for all jobs). `true` runs the warp-compacted R ≥ 2 splat kernel, `false` patch 0008's per-lane accept loop. Both produce the same splats (same draws, classes, pixels, depths and colours; only the order of the atomics differs), so with the default unbiased splatting (`atomicMin`) the PFMs should be bit-identical; the switch exists for A/B timing. Ignored for R = 1, `moment` and pinhole jobs.
+- `"interleave_compaction": true | false` — default `true` (`--no-interleave-compaction` or `--interleave-compaction 0` sets the default for all jobs). `true` runs the warp-compacted R ≥ 2 splat kernel, `false` the per-lane accept loop. Both produce the same splats (same draws, classes, pixels, depths and colours; only the order of the atomics differs), so with the default unbiased splatting (`atomicMin`) the PFMs should be bit-identical; the switch exists for A/B timing. Ignored for R = 1, `moment` and pinhole jobs.
 - Report fields added: `interleave_compaction` (the setting) and `compacted_kernel` (true iff the compacted kernel ran: interleaved, an effect on, R ≥ 2, compaction on); `effects` and `run_summary.json` also carry `interleave_compaction`.
 
-## Patch 0010: unclamped defaults
+## Unclamped defaults
 
 - `dof.coc_max_px` and `motion.motion_max_px` now default to **0 = no clamp** (they were 64 and 256, the
   CLI defaults that a job without the field inherited). This is the thin-lens / shutter integral the
@@ -130,27 +129,24 @@ Do not pass `--resolution` to `gps_headless`: GPS then ignores the camera's fiel
   start value); the viewer's sliders show "no clamp" at 0.
 - The report's `effects` echo the effective values (0 = no clamp).
 - Jobs that set the fields explicitly keep their clamp. Interleaved jobs still change in isolated
-  pixels, from the FMA pinning (`docs/gps_notes.md`, "Patch 0010"). `eval/make_jobs.py` writes
+  pixels, from the FMA pinning. `eval/make_jobs.py` writes
   `coc_max_px` for every DoF job, using 64 when the effect definition omits it, so a config gets the
   unclamped behaviour only with an explicit `coc_max_px: 0`. `motion_max_px` is written only if the
-  effect sets it, so motion jobs without it change from 256 to no clamp with a 0010 binary.
-- Baselines: `eval/baselines/dofgs_gsplat.py` (via `blur_model.py`) and `postprocess_dof.py` clamp
-  the CoC only for a truthy `coc_max_px`, so absent, `null` and 0 already mean no clamp there. The
-  DOF-GS-style baseline never applies `motion_max_px`.
+  effect sets it, so motion jobs without it have no clamp.
 - Cost of no clamp: with moderate blur the frame time is unchanged. With a huge depth range (x16,
   near CoC of hundreds of pixels) an interleaved R = 2 frame goes from ≈ 1.25× to 1.5–1.9× the
-  pinhole frame (daily 2026-10-27 §20, E9).
+  pinhole frame.
 
 ## E8: gsplat timing jobs and the timing protocol
 
 `eval/tools/time_gsplat.py` (run_eval step `gsplat_time`) reads `<run>/jobs_gsplat_time.json`,
-written by `eval/make_jobs.py` from a config's `gsplat_time:` block (`eval/configs/e8_baselines.yaml`).
+written by `eval/make_jobs.py` from a config's `gsplat_time:` block (`eval/configs/e8_main_table.yaml`).
 Each job is a reference job (camera, `dof` / `motion`, no `reference`) plus a `timer` block:
 
 ```jsonc
-{"name": "e8_baselines_x4_c025_dof16_accum64_time", "camera_index": 25, "seed": 7,
+{"name": "e8_main_table_x4_c025_dof16_accum64_time", "camera_index": 25, "seed": 7,
  "dof": {"aperture_radius": 0.012, "focus_distance": 5.2, "coc_max_px": 64},
- "timer": {"mode": "accum",               // "pinhole" | "accum" | "dofgs"
+ "timer": {"mode": "accum",               // "pinhole" | "accum"
            "samples": 64,                 // accum: lens / shutter samples per frame (Sobol, as the reference)
            "batch": 1,                    // accum: views per rasterization call (1 = least memory)
            "frames": 32, "warmup_frames": 8, "supersampling_factor": 2}}
@@ -164,7 +160,7 @@ per timed frame and their medians (`gpu_ms_median`), `peak_mem_mb`
 plus `run_summary.json`. Out of memory at scene upload or in any frame is recorded as `OOM` and
 the run continues, so the 55M / 98M Gaussian rows show where tile-based rendering fails.
 `eval/metrics.py` turns these files into `metrics.csv` rows with `variant: timing` and
-`method` = the row name (`gs_pinhole`, `accum16`, `accum64`, `dofgs`).
+`method` = the row name (`gs_pinhole`, `accum16`, `accum64`).
 
 **Timing protocol (all E8 speed rows).** Same GPU (`gpu_pick`, `GPU_PICK_ALLOWED`), same scene,
 same 8 cameras (E4 path: every 25th, at most 8), output width 1920 (height from the camera
@@ -178,10 +174,8 @@ over frames; the table cell is the median over the 8 cameras. What one timed **f
 | GPS pinhole / moment / interleaved R (gps_headless) | one `gps.render()` (stages preprocess, distribute, splat, resolve): 1 sample per pixel of stochastic splatting at the internal 3840x2552 and the resolve to 1920x1276 including the progressive average (R^2 lens/shutter classes live inside this one render) | many frames (the 64-frame quality columns) |
 | 3DGS pinhole (`pinhole`) | one gsplat rasterization at 3840x2552 (K scaled by 2, SH evaluation included) + 2x2 box downsample | 1 frame (no blur) |
 | accumulation buffer N (`accum`) | N rasterizations at 3840x2552 (the reference's lens / shutter camera family, N Sobol samples), summed on the GPU, / N, downsampled; pinhole jobs have 1 sample | 1 frame (= the reference estimator with N samples) |
-| DOF-GS-style (`dofgs`) | the per-frame, view-dependent blur parameters (`eval/baselines/blur_model.py`: CoC dilation, shutter segment d d^T/12, mean shift, opacity scaling; CoC clamp scaled to internal pixels) + one rasterization with the enlarged covariances at 3840x2552 + downsample | 1 frame (deterministic) |
-| post-process DoF | not timed (CPU reference filter) | - |
 
-So a GPS frame and a gsplat pinhole / DOF-GS frame are the same unit of work per displayed
+So a GPS frame and a gsplat pinhole frame are the same unit of work per displayed
 frame; the accumulation buffer's frame is N renders. Memory is not measured identically:
 GPS reports device memory in use (`gpu_mem_used_mb`, cudaMemGetInfo, incl. the CUDA context
 and anything else on the GPU), the gsplat rows report torch's peak allocation (excl. context;

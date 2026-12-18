@@ -1,32 +1,10 @@
-"""Blurred screen-space footprint of a Gaussian (depth of field + motion blur).
+"""[Baseline: GPS + v1 moment matching] Blurred screen-space footprint of one Gaussian.
 
-This module is the single Python source of truth for the formulas implemented
-in CUDA in ``gps/src/dof/camera_effects.cuh`` (shipped as a patch against GPS).
-``tests/cpp/test_camera_effects.cpp`` checks that both agree.
-
-All quantities are in *render-buffer* pixels, i.e. the supersampled buffer that
-GPS splats into (``up_width = width * supersampling_factor``).
-
-Thin lens (exactly what the reference renderer integrates, see docs/math.md):
-    a lens sample at offset (ax, ay) inside a disc of radius A (world units),
-    with the projection re-centred so that the plane at depth z_f stays fixed,
-    moves the projection of a point at depth z by  f_px * (ax, ay) * (1/z_f - 1/z).
-    Hence the blur kernel is a uniform disc of radius
-        c(z) = f_px * A * |1/z - 1/z_f|          (pixels)
-    (the planning doc writes K * |1/z - 1/z_f| * z_f with K = f_px * A / z_f).
-
-Moment matching (second moments add under convolution):
-    disc of radius c          -> covariance (c^2 / 4) I
-    segment from p0 to p1     -> covariance d d^T / 12,  d = p1 - p0, mean (p0 + p1) / 2
-    Sigma_b = Sigma + (c^2/4) I + d d^T / 12
-    alpha_b = alpha * sqrt(det Sigma / det Sigma_b)      (opacity mass conservation)
-
-Alpha cutoff (new, see docs/math.md Sec. "1/255 cutoff"):
-    GPS rejects points where alpha(q) < 1/255. Under blur alpha_b is small and a
-    fixed cutoff would discard most of the blurred mass. Scaling the cutoff by
-    alpha_b / alpha keeps the *fraction* of discarded mass equal to the pinhole
-    case:  tau_b = (1/255) * alpha_b / alpha.
+Independent per-Gaussian blur: Sigma_b = Sigma + c^2/4 I + d d^T/12,
+alpha_b = alpha * sqrt(det Sigma / det Sigma_b). Python twin of the moment-matching
+path in renderer src/dof/camera_effects.cuh.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -38,11 +16,11 @@ ALPHA_CUTOFF = 1.0 / 255.0
 
 @dataclass
 class Footprint:
-    mean: np.ndarray       # (..., 2)
-    cov: np.ndarray        # (..., 2, 2)
-    alpha: np.ndarray      # (...)
-    alpha_scale: np.ndarray  # alpha_b / alpha
-    alpha_cutoff: np.ndarray  # cutoff to use in the splat kernel
+    mean: np.ndarray
+    cov: np.ndarray
+    alpha: np.ndarray
+    alpha_scale: np.ndarray
+    alpha_cutoff: np.ndarray
 
 
 def coc_radius_px(depth, focal_px, aperture_radius, focus_distance, coc_max=None):
@@ -55,16 +33,7 @@ def coc_radius_px(depth, focal_px, aperture_radius, focus_distance, coc_max=None
 
 
 def blur_footprint(mean, cov, alpha, coc=None, motion=None, scale_cutoff=True, motion_max=None):
-    """Return the moment-matched blurred footprint.
-
-    mean:   (..., 2) pixel position of the Gaussian at shutter close / pinhole.
-    cov:    (..., 2, 2) screen covariance (after GPS's +0.3*ss^2 dilation).
-    alpha:  (...) peak opacity.
-    coc:    (...) circle of confusion radius (pixels) or None.
-    motion: (..., 2) screen displacement d = p_close - p_open or None.
-            The Gaussian sweeps from mean - d to mean during the shutter.
-    motion_max: clamp of |d| (pixels), as in CUDA (None/<=0: no clamp).
-    """
+    """Return the moment-matched blurred footprint."""
     mean = np.asarray(mean, dtype=np.float64)
     cov = np.asarray(cov, dtype=np.float64)
     alpha = np.asarray(alpha, dtype=np.float64)
@@ -90,13 +59,7 @@ def blur_footprint(mean, cov, alpha, coc=None, motion=None, scale_cutoff=True, m
 
 
 def point_count_ratio(alpha, alpha_scale):
-    """lambda_b / lambda for the Poisson-corrected point count.
-
-    lambda   = 2 pi sqrt|S|   Li2(alpha)
-    lambda_b = 2 pi sqrt|S_b| Li2(alpha_b) = 2 pi sqrt|S| alpha Li2(alpha_b)/alpha_b
-    Because Li2(x)/x is increasing, lambda_b <= lambda: blur never increases the
-    expected number of points of a Gaussian (it removes Li2 'saturation').
-    """
+    """lambda_b / lambda for the Poisson-corrected point count."""
     from gps_numerics import li2
 
     alpha = np.asarray(alpha, dtype=np.float64)

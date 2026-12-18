@@ -1,33 +1,20 @@
-"""Numerical building blocks of Gaussian Point Splatting (GPS), in NumPy.
+"""[GPS core, NumPy port] Numerical building blocks of Gaussian Point Splatting.
 
-Everything here mirrors code in third_party/gaussian-point-splatting:
-
-* ``li2`` / ``li2_inv``            exact dilogarithm and its inverse on [0, 1]
-* ``gps_dilog_poly``              port of ``Random::dilog``      (src/core/random/random.cuh)
-* ``gps_inv_dilog_poly``          port of ``Random::inv_dilog``  (src/core/random/random.cuh)
-* ``corrected_box_muller``        port of ``Random::correctedBoxMuller``
-* ``gps_poisson_qn3``             port of ``Random::poisson``    (src/core/random/poisson.cuh)
-
-The polynomial ports are used to quantify how far GPS's float approximations are
-from the exact functions (see ``check_gps_numerics.py``).
+Li2 / inverse-Li2 (Poisson opacity correction), the corrected Box-Muller radius,
+GPS's Poisson sampler and the expected point count per Gaussian. Used by the CPU
+prototypes to reproduce GPS exactly without a GPU.
 """
+
 from __future__ import annotations
 
 import numpy as np
 from scipy.special import spence
 
-LI2_MAX = np.pi ** 2 / 6.0  # Li2(1)
+LI2_MAX = np.pi ** 2 / 6.0
 
 
-# ---------------------------------------------------------------------------
-# exact functions
-# ---------------------------------------------------------------------------
 def li2(x):
-    """Dilogarithm Li2(x) = -int_0^x ln(1-t)/t dt for x in [0, 1].
-
-    scipy's ``spence(z)`` is defined as int_1^z ln(t)/(1-t) dt, which gives
-    Li2(x) = spence(1 - x).
-    """
+    """Dilogarithm Li2(x) = -int_0^x ln(1-t)/t dt for x in [0, 1]."""
     x = np.asarray(x, dtype=np.float64)
     return spence(1.0 - x)
 
@@ -60,9 +47,6 @@ def li2_inv_fast(y):
     return np.interp(np.asarray(y, dtype=np.float64), ys, xs)
 
 
-# ---------------------------------------------------------------------------
-# GPS polynomial approximations (float32, as on the GPU)
-# ---------------------------------------------------------------------------
 _DILOG_COEFFS = [
     -6.09201442e-01, 1.79126616e00, -2.14953223e00, 1.26304372e00,
     -4.59069895e-01, -1.87417414e-01, 1.99603130e00, 5.99669467e-05,
@@ -99,16 +83,8 @@ def gps_inv_dilog_poly(y):
     return _horner(_INV_DILOG_COEFFS, t).astype(np.float32)
 
 
-# ---------------------------------------------------------------------------
-# radial inverse-CDF sampling of the corrected density
-# ---------------------------------------------------------------------------
 def corrected_radius(u0, alpha, exact: bool = True):
-    """Mahalanobis radius r of a sample from the Poisson-corrected density.
-
-    GPS (paper Sec. 3.4, ``Random::correctedBoxMuller``):
-        a = Li2^{-1}((1 - u0) * Li2(alpha)) / alpha,   r = sqrt(-2 ln a)
-    so that the 2D density is proportional to -ln(1 - alpha * exp(-r^2/2)).
-    """
+    """Mahalanobis radius r of a sample from the Poisson-corrected density."""
     u0 = np.asarray(u0, dtype=np.float64)
     alpha = np.asarray(alpha, dtype=np.float64)
     if exact:
@@ -131,15 +107,8 @@ def corrected_box_muller(u0, u1, alpha, exact: bool = True):
     return r * np.cos(th), r * np.sin(th)
 
 
-# ---------------------------------------------------------------------------
-# Poisson sampling
-# ---------------------------------------------------------------------------
 def gps_poisson_qn3(rng: np.random.Generator, lam):
-    """Port of GPS's Poisson sampler (Giles 2016 QN3 normal asymptotics).
-
-    Accurate for large lambda; biased for lambda << 1 (quantified in
-    check_gps_numerics.py).
-    """
+    """Port of GPS's Poisson sampler (Giles 2016 QN3 normal asymptotics)."""
     lam = np.asarray(lam, dtype=np.float64)
     u1 = rng.random(lam.shape)
     u2 = rng.random(lam.shape)
@@ -158,11 +127,7 @@ def gps_poisson_qn3(rng: np.random.Generator, lam):
 
 
 def expected_point_count(alpha, sqrt_det, corrected: bool = True):
-    """GPS ``importance`` (expected number of points, sub-pixel area A = 1).
-
-    corrected:   2*pi*sqrt|Sigma| * Li2(alpha)
-    uncorrected: 2*pi*sqrt|Sigma| * alpha
-    """
+    """GPS ``importance`` (expected number of points, sub-pixel area A = 1)."""
     alpha = np.asarray(alpha, dtype=np.float64)
     base = 2.0 * np.pi * np.asarray(sqrt_det, dtype=np.float64)
     return base * (li2(alpha) if corrected else alpha)

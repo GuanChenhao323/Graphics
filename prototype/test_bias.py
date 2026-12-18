@@ -1,33 +1,13 @@
-"""Bias experiment for depth of field in GPS (prompt step 2, part 2; go/no-go T3).
+"""[Analysis: bias of independent blurring] Single-Gaussian defocus experiment.
 
-A single 2D Gaussian (render-buffer pixels) is defocused by a uniform disc of
-radius c. For every configuration we compute *converged* (expected) images in
-closed form -- P(pixel gets >= 1 point) = 1 - exp(-Lambda) for a Poisson
-process -- so the comparison is free of Monte-Carlo noise.
+Compares the opacity mass of one defocused Gaussian rendered with moment matching,
+fixed 1/255 cutoff, no alpha correction, per-point lens offsets and the exact disc.
+Writes results/bias.
 
-Reference
-  ref_gps   : average over K lens positions of the pinhole GPS image
-              (exactly the thin-lens integral of what GPS would render; isolates
-              the error introduced by the depth-of-field treatment)
-  ref_3dgs  : average over K lens positions of 3DGS-style per-pixel alpha
-              (alpha at pixel centre, 1/255 cutoff, clamped to 0.99); this is what
-              the gsplat reference renderer produces. Reported for information.
-
-Methods
-  ours              moment-matched Sigma_b, alpha_b (mass conserving), Poisson
-                    correction on the blurred Gaussian, cutoff scaled by alpha_b/alpha
-  ours_fixed_cutoff same, but GPS's fixed 1/255 cutoff         (ablation)
-  no_alpha_corr     Sigma_b but alpha unchanged ("only blow up Sigma")
-  per_point_offset  sample the pinhole Gaussian, offset each point by its own
-                    lens sample (classic stochastic rasterisation) -> biased (Jensen)
-  exact_disc        alpha_b(q) = alpha * (G (*) disc)(q) without the Gaussian
-                    approximation (planning doc Sec. 5.4), Poisson-corrected
-
-Outputs (in --out): bias_table.csv, bias_table.md, profiles_*.png,
-point_count_ratio.png, summary.json
-
-Run:  python prototype/test_bias.py [--lens 2048] [--out results/bias]
+Usage:
+    python prototype/test_bias.py --lens 2048 --out results/bias
 """
+
 from __future__ import annotations
 
 import argparse
@@ -43,8 +23,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "reference"))
 
-from dof_footprint import ALPHA_CUTOFF, blur_footprint, point_count_ratio  # noqa: E402
-from gps_proto import (  # noqa: E402
+from dof_footprint import ALPHA_CUTOFF, blur_footprint, point_count_ratio
+from gps_proto import (
     Gaussian2D,
     accept_mask,
     expected_coverage,
@@ -53,7 +33,7 @@ from gps_proto import (  # noqa: E402
     pixel_subsamples,
     sample_coverage,
 )
-from lens_sampling import disc_samples  # noqa: E402
+from lens_sampling import disc_samples
 
 METHODS = ["ours", "ours_fixed_cutoff", "no_alpha_corr", "per_point_offset", "exact_disc"]
 
@@ -76,7 +56,7 @@ def run_config(sigma, alpha, c, n_lens=2048, sub=6, seed=0, aniso=1.0):
     ref_gps = np.zeros((size, size))
     ref_3dgs = np.zeros((size, size))
     lam_mean = np.zeros((size, size))
-    alpha_conv = np.zeros_like(X)  # alpha (*) disc on the sub-pixel grid
+    alpha_conv = np.zeros_like(X)
     for s in lens:
         gs = Gaussian2D(mean=mean + s, cov=cov, alpha=alpha)
         lam_k = expected_intensity(gs, size, size, sub=sub)
@@ -100,10 +80,8 @@ def run_config(sigma, alpha, c, n_lens=2048, sub=6, seed=0, aniso=1.0):
     g_noc = Gaussian2D(mean=fp.mean, cov=fp.cov, alpha=alpha, cutoff=ALPHA_CUTOFF)
     out["no_alpha_corr"] = expected_coverage(g_noc, size, size, sub=sub)
     out["per_point_offset"] = 1.0 - np.exp(-lam_mean)
-    # exact disc convolution: Poisson correction applied to the true blurred alpha
     lam_ex = neg_log_transmittance(alpha_conv).mean(axis=-1)
     corner = np.zeros((size, size))
-    # corner cutoff on the exact field, scaled like ours (evaluate at integer corners)
     xs0, ys0 = np.meshgrid(np.arange(size, dtype=float), np.arange(size, dtype=float))
     for s in lens:
         corner += Gaussian2D(mean=mean + s, cov=cov, alpha=alpha).value(xs0, ys0)
@@ -111,7 +89,7 @@ def run_config(sigma, alpha, c, n_lens=2048, sub=6, seed=0, aniso=1.0):
     acc_ex = accept_mask(gb, size, size, use_bounds=True, use_cutoff=False) & (corner >= float(fp.alpha_cutoff))
     out["exact_disc"] = 1.0 - np.exp(-lam_ex * acc_ex)
 
-    analytic_mass = alpha * 2.0 * np.pi * np.sqrt(np.linalg.det(cov))  # integral of alpha*G over the plane
+    analytic_mass = alpha * 2.0 * np.pi * np.sqrt(np.linalg.det(cov))
     rows = []
     for m in METHODS:
         img = out[m]
@@ -133,7 +111,6 @@ def run_config(sigma, alpha, c, n_lens=2048, sub=6, seed=0, aniso=1.0):
         "alpha_scale": float(fp.alpha_scale),
         "point_count_ratio": float(point_count_ratio(alpha, fp.alpha_scale)),
         "ref_gps_vs_ref_3dgs_rmse": float(np.sqrt(np.mean((ref_gps - ref_3dgs) ** 2))),
-        # pinhole-GPS opacity inflation of small opaque Gaussians (pixel integration of -ln(1-alpha))
         "kappa_ref_gps_mass_vs_analytic": float(ref_gps.sum() / analytic_mass),
         "kappa_ref_3dgs_mass_vs_analytic": float(ref_3dgs.sum() / analytic_mass),
     }
@@ -163,7 +140,6 @@ def plot_profiles(images, title, path):
         ax[0].plot(x, images[k][y], **st)
         if k != "ref_gps":
             ax[1].plot(x, images[k][y] - images["ref_gps"][y], **st)
-    # 'no alpha correction' is an order of magnitude off: keep it out of the y range and annotate
     others = [k for k in styles if k != "no_alpha_corr"]
     top = max(images[k][y].max() for k in others)
     span = max(np.abs(images[k][y] - images["ref_gps"][y]).max() for k in others if k != "ref_gps")
@@ -215,11 +191,11 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    sigmas = [1.1, 3.0]           # 1.1 ~ sqrt(0.3 * 2^2): smallest Gaussian GPS renders at 2x2 SS
+    sigmas = [1.1, 3.0]
     alphas = [0.5, 0.9, 1.0]
     cs = [4, 8, 16]
     configs = [(s_, a_, c_) for s_ in sigmas for a_ in alphas for c_ in cs]
-    configs += [(1.1, 0.2, 32), (1.1, 1.0, 32)]   # strong blur: where the fixed 1/255 cutoff loses mass
+    configs += [(1.1, 0.2, 32), (1.1, 1.0, 32)]
     if args.quick:
         configs = [(1.1, 0.9, 8), (1.1, 1.0, 8), (1.1, 0.2, 32)]
 
@@ -236,12 +212,10 @@ def main():
         if (sigma, alpha, c) in [(1.1, 1.0, 8), (3.0, 0.9, 8), (1.1, 0.5, 16), (3.0, 1.0, 16), (1.1, 0.2, 32)]:
             plot_profiles(images, f"sigma={sigma}, alpha={alpha}, c={c}",
                           os.path.join(args.out, f"profiles_{key}.png"))
-    # anisotropic sanity case
     rows, extra, images, _ = run_config(1.5, 0.9, 8, n_lens=args.lens, sub=args.sub, aniso=3.0)
     all_rows += rows
     extras["aniso3_sigma1.5_alpha0.9_c8"] = extra
 
-    # Monte-Carlo cross-check of the analytic expectation for the blurred Gaussian
     rows_mc, _, images_mc, gb = run_config(1.1, 0.9, 8, n_lens=256, sub=args.sub)
     rng = np.random.default_rng(7)
     size = images_mc["ours"].shape[0]
@@ -257,7 +231,6 @@ def main():
         w.writeheader()
         w.writerows(all_rows)
 
-    # markdown tables vs ref_gps: RMSE and opacity-mass ratio (bias)
     cfgs = sorted({(r["sigma"], r["aniso"], r["alpha"], r["c"]) for r in all_rows})
     sel_all = {cfg: {r["method"]: r for r in all_rows
                      if (r["sigma"], r["aniso"], r["alpha"], r["c"]) == cfg and r["reference"] == "ref_gps"}
@@ -291,22 +264,16 @@ def main():
            and r["alpha"] == 1.0 and r["c"] == 8]
     ours_rows = [sel_all[c]["ours"] for c in cfgs]
     crit = {
-        # A: ours conserves opacity mass (no systematic transparency/opacity bias)
         "A_ours_mass_unbiased_within_3pct": all(abs(r["mass_vs_analytic"] - 1) < 0.03 for r in ours_rows),
-        # B: per-point lens offsets are measurably too opaque (Jensen) at alpha = 1, c = 8
         "B_per_point_offset_too_opaque_alpha1_c8": all(r["mean_signed"] > 0 and r["mass_ratio"] > 1.02 for r in ppo),
-        # C: correcting alpha matters: ours beats 'only blow up Sigma' everywhere
         "C_ours_beats_no_alpha_corr_everywhere": all(sel_all[c]["ours"]["rmse"] < sel_all[c]["no_alpha_corr"]["rmse"] for c in cfgs),
-        # E: the closed-form expectation equals the Monte-Carlo sampler
         "E_mc_cross_check": mc_check["max_z"] < 5.5,
     }
     info = {
-        # the planning prompt's original wording: ours has the lowest RMSE among the three schemes
         "original_criterion_ours_lowest_rmse_all_configs": all(
             min(three, key=lambda m: sel_all[c][m]["rmse"]) == "ours" for c in cfgs),
         "configs_where_per_point_offset_has_lower_rmse": [
             list(c) for c in cfgs if sel_all[c]["per_point_offset"]["rmse"] < sel_all[c]["ours"]["rmse"]],
-        # D: Sec. 5.4 exact disc is the best method everywhere
         "D_exact_disc_lowest_rmse_all_configs": all(
             min(METHODS, key=lambda m: sel_all[c][m]["rmse"]) == "exact_disc" for c in cfgs),
     }

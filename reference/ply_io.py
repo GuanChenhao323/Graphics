@@ -1,11 +1,5 @@
-"""Minimal reader for 3DGS ``point_cloud.ply`` files (binary little endian).
+"""[Reference] Reader / writer for 3DGS point_cloud.ply files."""
 
-Activations follow the original 3DGS code and GPS's loader
-(src/core/gaussians/gaussian_loader.cu):
-  opacity = sigmoid(opacity_raw)   scale = exp(scale_raw)   quat = normalize(rot_0..3)  (w, x, y, z)
-  SH: f_dc_0..2 = degree-0 coefficients; f_rest_* are channel-major
-      (f_rest_0..14 = R, 15..29 = G, 30..44 = B for degree 3).
-"""
 from __future__ import annotations
 
 import os
@@ -23,11 +17,11 @@ _PLY_TYPES = {
 
 @dataclass
 class GaussianScene:
-    means: np.ndarray       # (N, 3) float32
-    quats: np.ndarray       # (N, 4) float32, (w, x, y, z), normalised
-    scales: np.ndarray      # (N, 3) float32, activated
-    opacities: np.ndarray   # (N,)   float32, activated
-    sh: np.ndarray          # (N, K, 3) float32, K = (deg+1)^2
+    means: np.ndarray
+    quats: np.ndarray
+    scales: np.ndarray
+    opacities: np.ndarray
+    sh: np.ndarray
     sh_degree: int
 
     def __len__(self):
@@ -63,8 +57,7 @@ def _parse_header(f):
 
 
 def sample_means_opacity(path: str, max_points: int = 2_000_000, seed: int = 0):
-    """Positions and activated opacities of (a strided subset of) the Gaussians,
-    read through a memory map so that 100M-Gaussian files stay cheap."""
+    """Positions and activated opacities of (a strided subset of) the Gaussians, read through a memory map so that 100M-Gaussian files stay cheap."""
     if os.path.isdir(path):
         path = resolve_model_path(path)
     with open(path, "rb") as f:
@@ -130,8 +123,8 @@ def load_3dgs_ply(path: str, max_sh_degree: int = 3) -> GaussianScene:
     sh = np.zeros((len(v), k, 3), dtype=np.float32)
     sh[:, 0, :] = dc
     if deg > 0:
-        rest = np.stack([v[nm] for nm in rest_names], -1).astype(np.float32)  # (N, 3*n_rest)
-        rest = rest.reshape(len(v), 3, n_rest).transpose(0, 2, 1)             # (N, n_rest, 3)
+        rest = np.stack([v[nm] for nm in rest_names], -1).astype(np.float32)
+        rest = rest.reshape(len(v), 3, n_rest).transpose(0, 2, 1)
         sh[:, 1:, :] = rest[:, : k - 1, :]
     return GaussianScene(means, q.astype(np.float32), scales.astype(np.float32),
                          opac.astype(np.float32), sh, deg)

@@ -1,13 +1,10 @@
-"""Shutter motion-blur reference for one camera (wrapper around render_reference.py).
+"""[Reference: 3DGS accumulation buffer] Motion-blur reference for one camera.
 
-Camera motion: the shutter opens at --open-cam-index (or at the closing camera
-translated by --open-offset, world units) and closes at --cam-index; poses are
-interpolated with lerp/slerp. Object motion: Gaussians whose stored mean lies in
---aabb move rigidly from --obj-offset-open to --obj-offset-close.
-
-    python reference/render_mb_reference.py --model-path data/bicycle --cam-index 10 \
+Usage:
+    python reference/render_mb_reference.py --model-path data/models/bicycle --cam-index 10 \
         --open-offset 0.1 0 0 --samples 128 --out-dir out/ref_mb
 """
+
 import argparse
 import json
 import os
@@ -15,8 +12,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import render_reference  # noqa: E402
-from cameras import load_cameras_json  # noqa: E402
+import render_reference
+from cameras import load_cameras_json
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model-path", required=True)
