@@ -1,13 +1,9 @@
-"""CPU checks of the reference renderer (numpy backend, synthetic scenes).
+"""[Test: reference renderer] Camera conventions and thin-lens / motion blur of the reference (CPU).
 
-Validates the camera conventions shared with GPS and, most importantly, that
-the thin-lens reference produces exactly the blur the CUDA patch models:
-  * a Gaussian at depth z is blurred by a disc of radius c = f A |1/z - 1/z_f|
-    (second moment grows by c^2/4, centroid fixed)
-  * a Gaussian on the focal plane is unchanged
-  * object motion over the shutter adds d d^T/12 and moves the centroid by d/2
-Run:  python tests/test_reference_cpu.py
+Usage:
+    python tests/test_reference_cpu.py
 """
+
 from __future__ import annotations
 
 import json
@@ -20,19 +16,19 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
 
-from cameras import c_roundf, gps_camera, lens_camera  # noqa: E402
-from image_io import read_pfm, write_pfm  # noqa: E402
-from ply_io import GaussianScene, load_3dgs_ply, write_3dgs_ply  # noqa: E402
-from rasterize import SH_C0, NumpyBackend  # noqa: E402
-import render_reference  # noqa: E402
+from cameras import c_roundf, gps_camera, lens_camera
+from image_io import read_pfm, write_pfm
+from ply_io import GaussianScene, load_3dgs_ply, write_3dgs_ply
+from rasterize import SH_C0, NumpyBackend
+import render_reference
 
-W0, H0 = 1000, 750            # "dataset" camera
-TARGET_W = 240                # GPS --set-target-width
+W0, H0 = 1000, 750
+TARGET_W = 240
 
 
 def make_scene(points, sigma=0.01, opacity=0.3):
     n = len(points)
-    dc = (1.0 - 0.5) / SH_C0  # white
+    dc = (1.0 - 0.5) / SH_C0
     sh = np.zeros((n, 1, 3), np.float32)
     sh[:, 0, :] = dc
     return GaussianScene(np.asarray(points, np.float32), np.tile([1, 0, 0, 0], (n, 1)).astype(np.float32),
@@ -78,7 +74,6 @@ def test_lens_camera_keeps_focal_plane():
         p = K @ (w2c @ X)[:3]
         q = cam.K @ (cam.w2c @ X)[:3]
         assert np.allclose(p[:2] / p[2], q[:2] / q[2], atol=1e-9)
-    # a point at depth z moves by f*a*(1/zf - 1/z)
     z = 6.0
     Y = np.array([0.0, 0.0, z, 1.0])
     w2c, K = lens_camera(cam, (0.05, 0.0), zf)
@@ -126,7 +121,7 @@ def test_defocus_matches_coc_formula():
     assert abs(cx1 - cx0) < 0.05 and abs(cy1 - cy0) < 0.05
     assert abs(vx1 - (vx0 + c * c / 4)) / (vx0 + c * c / 4) < 0.03
     assert abs(vy1 - (vy0 + c * c / 4)) / (vy0 + c * c / 4) < 0.03
-    assert abs(m1 / m0 - 1) < 0.02          # low opacity: blending ~linear, mass preserved
+    assert abs(m1 / m0 - 1) < 0.02
 
 
 def test_focal_plane_is_sharp():
@@ -164,8 +159,6 @@ def test_camera_motion_runs():
     mb = _render(d, job, n=128)
     cam = gps_camera(camera_entry(), TARGET_W)
     dpx = cam.fx * 0.2 / z
-    # at shutter open the camera sits at +x, so the point appears further left (-x):
-    # the time-averaged centroid lies dpx/2 left of the shutter-close projection
     _, cx0, _, vx0, _ = moments(pin)
     _, cx1, _, vx1, _ = moments(mb)
     assert abs((cx0 - cx1) - dpx / 2) < 0.05, (cx0 - cx1, dpx / 2)

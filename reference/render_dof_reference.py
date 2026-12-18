@@ -1,13 +1,10 @@
-"""Thin-lens depth-of-field reference for one camera (wrapper around render_reference.py).
+"""[Reference: 3DGS accumulation buffer] Depth-of-field reference for one camera.
 
-    python reference/render_dof_reference.py --model-path data/bicycle --cam-index 0 \
-        --aperture 0.05 --focus 4.0 --samples 256 --checkpoints 64,256 --out-dir out/ref_dof
-
-Each sample moves the camera centre to a point of the lens disc (Sobol/Halton,
-concentric mapping) and shifts the principal point by f*a/z_f so that the plane at
-depth z_f stays fixed; the images are averaged. --checkpoints 64,256 also stores the
-64-sample prefix and reports PSNR(64 vs 256) (go/no-go T2 wants > 40 dB).
+Usage:
+    python reference/render_dof_reference.py --model-path data/models/bicycle --cam-index 0 \
+        --aperture 0.05 --focus 4.0 --samples 256 --out-dir out/ref_dof
 """
+
 import argparse
 import json
 import os
@@ -15,7 +12,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import render_reference  # noqa: E402
+import render_reference
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model-path", required=True)

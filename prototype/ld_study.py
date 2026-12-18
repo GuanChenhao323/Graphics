@@ -1,22 +1,12 @@
-"""64-frame error of the patch-0008 frame samplers (docs/math.md Sec. 11.7).
+"""[SCPS: Frame accumulation] Error of the frame-to-frame sampling schemes.
 
-For each R in {1, 2, 4} and each sampler ("random" = patch 0007, "ld", "ld_fixed_jitter"),
-renders nothing: it averages test integrands over the R*R lens / shutter samples of
-`frames` consecutive frames of `prototype/interleave.make_samples_batch` (headless
-conventions: frame index f = 0..frames-1, run offsets = run_offsets(run seed),
-frame seeds consecutive) and reports the RMS error over `runs` independent runs, and its
-ratio to "random".
+Compares the per-frame sampling orders (random, ld, ld_fixed_jitter) of the R^2
+lens/shutter samples on smooth test integrals after 64 accumulated frames.
 
-    lens integrands (unit disc):  quad  (a_x + 0.3)^2
-                                  cos3y cos(3 a_y)
-                                  edge  [a_x > 0.2]
-                                  disc  [|a - (0.3, 0)| < 0.4]
-    shutter integrands ([0, 1)):  sin   sin(2 pi t)
-                                  step  [t < 0.37]
-
-Run:  python prototype/ld_study.py [--frames 64] [--runs 96] [--R 1 2 4]
-Deterministic (all seeds fixed); runs in about a second.
+Usage:
+    python prototype/ld_study.py
 """
+
 from __future__ import annotations
 
 import argparse
@@ -26,7 +16,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import interleave as il  # noqa: E402
+import interleave as il
 
 SAMPLERS = ("random", "ld", "ld_fixed_jitter")
 LENS = {
@@ -44,7 +34,7 @@ SHUTTER = {
 def lens_exact(n=2048):
     r = np.sqrt((np.arange(n) + 0.5) / n)
     th = 2.0 * np.pi * (np.arange(n) + 0.5) / n
-    a = np.stack([np.outer(r, np.cos(th)), np.outer(r, np.sin(th))], -1)  # equal-area polar grid
+    a = np.stack([np.outer(r, np.cos(th)), np.outer(r, np.sin(th))], -1)
     return {k: float(np.mean(f(a))) for k, f in LENS.items()}
 
 

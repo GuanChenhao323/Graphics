@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Everything that runs without a GPU: unit tests, parity test, CUDA syntax check,
-# prototype validation and the T3 bias experiment (quick mode unless --full).
+# [Tests] Everything that runs without a GPU: unit tests, CUDA/Python parity,
+# CUDA syntax check, GPS prototype validation and the single-Gaussian bias experiment.
+#
+#   scripts/check_cpu.sh          quick mode (~1-2 min)
+#   scripts/check_cpu.sh --full   also regenerates results/proto and results/bias
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -16,8 +19,8 @@ if [ $FULL = 1 ]; then
   run python3 prototype/test_gps_proto.py --spp 200000 --out results/proto
   run python3 prototype/test_bias.py --lens 2048 --out results/bias
 else
-  run python3 prototype/test_gps_proto.py --spp 20000 --out /tmp/gps_dof_proto
-  run python3 prototype/test_bias.py --quick --lens 256 --out /tmp/gps_dof_bias
+  run python3 prototype/test_gps_proto.py --spp 20000 --out /tmp/scps_proto
+  run python3 prototype/test_bias.py --quick --lens 256 --out /tmp/scps_bias
 fi
 [ $fail = 0 ] && echo "ALL CPU CHECKS PASSED" || echo "SOME CPU CHECKS FAILED"
 exit $fail

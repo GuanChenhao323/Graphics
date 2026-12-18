@@ -1,15 +1,10 @@
-"""Build large test scenes by tiling a 3DGS scene on a grid (for the scaling study
-when the 25M-106M Gaussian scenes are not available).
+"""[Evaluation tool] Builds 25M-98M Gaussian scenes by tiling a 3DGS scene (scaling study).
 
+Usage:
     python eval/tools/replicate_scene.py data/models/bicycle --grid 4 4 --drop-sh \
         --out data/synthetic/bicycle_x16
-
-Copies are laid out in the scene's x/z plane (spacing = bounding-box size of the
-central 98 % of the Gaussians times (1 + --gap)). The original copy stays at the
-origin, so the original cameras.json still looks at it; it is copied next to the
-new point_cloud.ply. --drop-sh keeps only degree-0 colour (56 bytes/Gaussian),
-which keeps a 100M-Gaussian file around 6 GB; GPS then evaluates DC colour only.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -21,7 +16,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
-from ply_io import read_ply_vertices, resolve_model_path  # noqa: E402
+from ply_io import read_ply_vertices, resolve_model_path
 
 
 def main():

@@ -1,29 +1,14 @@
-"""End-to-end experiment driver: jobs -> reference -> GPS -> baselines -> metrics -> summary/plots.
+"""[Evaluation pipeline] Experiment driver.
 
-    python eval/run_eval.py eval/configs/dof_bicycle.yaml                # everything
-    python eval/run_eval.py eval/configs/dof_bicycle.yaml --steps gps,metrics
-    python eval/run_eval.py CONFIG --parallel                            # ref and GPS on two GPUs at once
-    python eval/run_eval.py CONFIG --reference-from runs/t4_dof_bicycle  # reuse identical references
-    python eval/run_eval.py eval/configs/e4_scaling_v2.yaml --steps jobs,gps   # every scene of 'scenes:'
-    python eval/run_eval.py eval/configs/e4_scaling_v2.yaml --scene x4 --steps jobs,gps
+Runs one experiment config end to end:
+jobs -> reference -> GPS/SCPS renders -> metrics -> summary and plots.
 
-GPUs are chosen with eval/gpu_pick.py (enough free memory, <= 4 GPUs total);
-pass --ref-gpu / --gps-gpu to pin them. Logs go to <run>/logs/.
-
-Configs with ``methods:`` fan GPS jobs out per method; metrics.csv gets a ``method`` column
-(``default`` for configs without ``methods:``) and summary.md groups by it. ``baselines:``
-run after the reference (step ``baseline``) on the reference GPU. With ``crops:`` the
-metrics step also writes metrics_crops.csv and a crop table in summary.md.
-
-E8 (eval/configs/e8_baselines.yaml): step ``gsplat_time`` runs eval/tools/time_gsplat.py on
-<run>/jobs_gsplat_time.json (config ``gsplat_time:``) on the reference GPU; the metrics step
-puts its per-job reports into metrics.csv as rows with variant ``timing`` (method = row name,
-status ok / OOM / error, quality columns empty). ``--scene`` takes a comma separated list.
-
-    python eval/run_eval.py eval/configs/e8_baselines.yaml --scene quality
-    python eval/run_eval.py eval/configs/e8_baselines.yaml --scene x1,x4,x9,x16,truck \
-        --steps jobs,gps,gsplat_time,metrics
+Usage:
+    python eval/run_eval.py eval/configs/e8_main_table.yaml --scene quality
+    python eval/run_eval.py CONFIG --steps gps,metrics
+    python eval/run_eval.py CONFIG --reference-from runs/<earlier run>
 """
+
 from __future__ import annotations
 
 import argparse
@@ -39,9 +24,9 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-import gpu_pick  # noqa: E402
-import make_jobs  # noqa: E402
-import metrics  # noqa: E402
+import gpu_pick
+import make_jobs
+import metrics
 
 DEFAULT_GPS_BIN = os.path.join(ROOT, "build", "gps", "build", "gps_headless")
 
@@ -90,8 +75,6 @@ def summarize(rows, run, crop_rows=None):
         table.append(rec)
         lines.append(f"| {eff} | {var} | {meth} | {rec['spp']} | {rec['psnr']:.2f} | {rec['ssim']:.4f} | "
                      f"{rec['lpips']:.4f} | {rec['flip']:.4f} | {rec['gpu_ms']:.2f} | {rec['points']:.3g} |")
-    # frame-time ratio against the pinhole effect of the same variant / frames (and method if the
-    # pinhole was fanned out too; otherwise its single 'default' job). T4 / E1 / E4 thresholds.
     pin = {(t["variant"], t["method"], t["frames"]): t["gpu_ms"] for t in table if t["effect"] == "pinhole"}
     ratios = []
     for t in table:
@@ -101,7 +84,7 @@ def summarize(rows, run, crop_rows=None):
             ratios.append(f"| {t['effect']} | {t['variant']} | {t['method']} | {t['spp']} | {t['gpu_ms'] / p:.2f} |")
     md = "## Mean over cameras\n\n" + "\n".join(lines) + "\n"
     if ratios:
-        md += ("\n## Frame time relative to pinhole (T4 < 2; plan v2 E1/E4 <= 1.15)\n\n"
+        md += ("\n## Frame time relative to pinhole\n\n"
                "| effect | variant | method | spp | ratio |\n|---|---|---|---|---|\n" + "\n".join(ratios) + "\n")
     crop_table = []
     if crop_rows:
@@ -199,18 +182,6 @@ def run_config(a, cfg_raw, tag=None):
         if p.returncode != 0:
             sys.exit(f"{name} failed (exit {p.returncode}), see {run}/logs/{name}.log")
 
-    if "baseline" in steps:
-        for b in man.get("baselines") or []:
-            gpu = choose_gpu(a.ref_gpu, b["need_gb"])
-            cmd = [sys.executable, b["script"], "--jobs", b["jobs"], "--model-path", scene["model_path"],
-                   "--camera-path", scene["camera_path"], "--width", str(scene["width"]), "--out-dir", b["out_dir"]]
-            cmd += [str(x) for x in b.get("args") or []]
-            p, log = launch(cmd, gpu, os.path.join(run, "logs", f"baseline_{b['name']}.log"))
-            p.wait()
-            log.close()
-            if p.returncode != 0:
-                sys.exit(f"baseline {b['name']} failed, see {run}/logs/baseline_{b['name']}.log")
-
     if "gsplat_time" in steps and man.get("gsplat_time"):
         gt = man["gsplat_time"]
         gpu = choose_gpu(a.ref_gpu, gt["need_gb"])
@@ -222,7 +193,7 @@ def run_config(a, cfg_raw, tag=None):
         p, log = launch(cmd, gpu, os.path.join(run, "logs", "gsplat_time.log"))
         p.wait()
         log.close()
-        if p.returncode != 0:   # OOM is recorded per job and is not a failure
+        if p.returncode != 0:
             sys.exit(f"gsplat_time failed, see {run}/logs/gsplat_time.log")
 
     if "metrics" in steps:
@@ -251,7 +222,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config")
     ap.add_argument("--out", default=None, help="run dir (with 'scenes:': parent dir of the per-scene runs)")
-    ap.add_argument("--steps", default="jobs,ref,gps,baseline,gsplat_time,metrics,plots")
+    ap.add_argument("--steps", default="jobs,ref,gps,gsplat_time,metrics,plots")
     ap.add_argument("--scene", default=None,
                     help="only these tags (comma separated) of a config with 'scenes:' (default: all)")
     ap.add_argument("--reference-from", default=None,

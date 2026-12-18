@@ -1,21 +1,10 @@
-"""E9 time-to-quality curves (daily 2026-10-27 Sec. 18, item 16).
+"""[Evaluation tool] Time-to-quality curves (PSNR vs. GPU time) for SCPS and the accumulation buffer.
 
-Step 1, on the server (needs the PFMs), `collect`: joins the quality runs (e9_time_to_quality_q6m / q98m),
-the separately seeded accumulation-buffer renders (accum_e9_<q>/seed*/<ref>_n<N>.pfm) and the timing runs
-(t6m / t98m) into one CSV of points (scale, effect, method, n = frames or samples, ms, psnr, flip).
-    python eval/tools/time_to_quality.py collect --runs /dev/shm/gpsdof/runs --accum /dev/shm/gpsdof \
-        --out results/e9/points.csv
-Step 2, anywhere, `plot`: results/paper_figs/time_to_quality_{6M,98M}.png and results/e9/time_to_quality.md
-    python eval/tools/time_to_quality.py plot results/e9/points.csv --extra-postdof 32.38,0.0871
-
-Time of a point (median over the 3 cameras, ms of GPU time per frame from the timing run, E8 protocol):
-  GPS methods: frames x per-frame ms of that method / effect.
-  Accumulation buffer: N x the 3DGS pinhole per-image ms (it is N full rasterisations; the measured N = 16
-  row is written to the table as a check).
-  DOF-GS-style: one image, its measured ms.
-Quality: mean over the 3 cameras (accumulation buffer: also over 2 seeds) against the 256 (dof16) /
-128 (mbcam48) sample reference.
+Usage:
+    python eval/tools/time_to_quality.py collect --runs runs --accum <dir> --out results/e9/points.csv
+    python eval/tools/time_to_quality.py plot results/e9/points.csv
 """
+
 from __future__ import annotations
 
 import argparse
@@ -29,7 +18,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCALES = {"6M": ("q6m", "t6m", "6.1 M Gaussians (bicycle)"), "98M": ("q98m", "t98m", "98.1 M Gaussians (bicycle x16)")}
 EFFECTS = ["dof16", "mbcam48", "dof16nc", "mbcam48nc"]
-ACCUM_OF = {"dof16nc": "dof16", "mbcam48nc": "mbcam48"}  # the reference never clamps: same images
+ACCUM_OF = {"dof16nc": "dof16", "mbcam48nc": "mbcam48"}
 
 
 def _rows(path):
@@ -47,14 +36,12 @@ def collect(a):
     for scale, (q, t, _) in SCALES.items():
         qrun = os.path.join(a.runs, f"e9_time_to_quality_{q}")
         trun = os.path.join(a.runs, f"e9_time_to_quality_{t}")
-        # per-frame / per-image ms, median over cameras
         tm = collections.defaultdict(list)
         for r in _rows(os.path.join(trun, "metrics.csv")):
             if r.get("gpu_ms_median") and r.get("status", "ok") in ("", "ok"):
                 key = (r["effect"], r["method"]) if r["variant"] != "timing" else ("*", r["method"])
                 tm[key].append(float(r["gpu_ms_median"]))
         ms = {k: statistics.median(v) for k, v in tm.items()}
-        # GPS methods and baselines from the quality run
         g = collections.defaultdict(list)
         for r in _rows(os.path.join(qrun, "metrics.csv")):
             if r["effect"] not in EFFECTS or not r["psnr"]:
@@ -66,12 +53,11 @@ def collect(a):
             if m in ("r2", "moment"):
                 per = ms.get((e, m))
                 t_ms = n * per if per else float("nan")
-            else:  # baselines (dofgs): measured per image
+            else:
                 t_ms = ms.get(("*", m), float("nan"))
             out.append(dict(scale=scale, effect=e, method=m, n=n, ms=t_ms,
                             psnr=statistics.mean(x[0] for x in v), flip=statistics.mean(x[1] for x in v),
                             count=len(v)))
-        # accumulation buffer: separately seeded renders vs the quality run's references
         acc = collections.defaultdict(list)
         refdir = os.path.join(qrun, "ref")
         for f in glob.glob(os.path.join(a.accum, f"accum_e9_{q}", "seed*", "*_n*.pfm")):
@@ -107,10 +93,9 @@ def collect(a):
     print(f"{len(out)} points -> {a.out}")
 
 
-STYLE = {"r2": ("ours: GPS + interleaved R=2 (frames)", "#1f5fbf", "o-", 2.4),
+STYLE = {"r2": ("SCPS R=2, ours (frames)", "#1f5fbf", "o-", 2.4),
          "moment": ("GPS + v1 moment matching (frames)", "#c8553d", "s-", 1.4),
-         "accum": ("3DGS accumulation buffer (N samples)", "#6a6a6a", "^-", 1.6),
-         "dofgs": ("3DGS + DOF-GS-style CoC (1 image)", "#d99a1e", "D", 0)}
+         "accum": ("3DGS accumulation buffer (N samples)", "#6a6a6a", "^-", 1.6)}
 
 
 def plot(a):
@@ -122,7 +107,6 @@ def plot(a):
     for r in pts:
         for k in ("n", "ms", "psnr", "flip"):
             r[k] = float(r[k])
-    post = [float(x) for x in a.extra_postdof.split(",")] if a.extra_postdof else None
     md = ["# E9 time to quality", "",
           "GPU time on an A100 (E8 timing protocol, median over the 3 quality cameras) against quality "
           "(mean over the same cameras; accumulation buffer also over 2 seeds). GPS methods: frames x per-frame "
@@ -149,9 +133,6 @@ def plot(a):
                         for r in q:
                             ax.annotate(f"{int(r['n'])}", (r["ms"], r[key]), textcoords="offset points",
                                         xytext=(4, -10 if m == "accum" else 5), fontsize=7, color=col)
-                if post and e.startswith("dof16") and scale == "6M":  # measured on bicycle (E8) only
-                    ax.axhline(post[0 if key == "psnr" else 1], ls=":", color="#2e9e6a", lw=1.3,
-                               label="GPS + post-process DoF (CPU impl., no time)")
                 for frame_ms, txt in ((33.3, "30 fps"), (1000, "1 s")):
                     ax.axvline(frame_ms, color="#bbbbbb", lw=0.8, ls="--")
                     ax.text(frame_ms, ax.get_ylim()[0], f" {txt}", fontsize=7, color="#888888", va="bottom")
@@ -159,7 +140,7 @@ def plot(a):
                 ax.set_xlabel("GPU time to this image (ms, log)")
                 ax.set_title(f"{e}: {lab}", fontsize=10)
                 ax.grid(alpha=0.3, which="both")
-            for m in ("r2", "moment", "accum", "dofgs"):
+            for m in ("r2", "moment", "accum"):
                 for r in sorted((r for r in sp if r["effect"] == e and r["method"] == m), key=lambda r: r["n"]):
                     md.append(f"| {e} | {m} | {int(r['n'])} | {r['ms']:.1f} | {r['psnr']:.2f} | {r['flip']:.4f} |")
         h, l = axes[0][0].get_legend_handles_labels()
@@ -194,7 +175,6 @@ def main():
     c.add_argument("--out", default="results/e9/points.csv")
     p = sub.add_parser("plot")
     p.add_argument("csv")
-    p.add_argument("--extra-postdof", default=None, help="PSNR,FLIP of the post-process DoF (dof16, 6M) for a reference line")
     p.add_argument("--fig-dir", default="results/paper_figs")
     p.add_argument("--md", default="results/e9/time_to_quality.md")
     p.add_argument("--effects", default="dof16nc,mbcam48nc", help="columns of the figure (comma separated)")

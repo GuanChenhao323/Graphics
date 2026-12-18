@@ -1,12 +1,9 @@
-"""Explanatory figures for the paper (no renders needed except the scaling data).
+"""[Figures] Explanatory paper figures: 1D bias profile, method sketch, scaling plot.
 
+Usage:
     python eval/tools/paper_diagrams.py --out results/paper_figs
-writes
-  fig_bias_1d.png          why blur-then-composite is biased: stacked translucent layers behind a thin lens (1D)
-  fig_method_overview.png  interleaved lens / shutter sampling: lens samples, sub-pixel classes, accept rule,
-                           cross-frame shift
-  fig_scaling_ms.png       per-frame GPU time vs number of Gaussians (E8-S, unclamped) with CoC p95 per scene
 """
+
 from __future__ import annotations
 
 import argparse
@@ -19,32 +16,31 @@ import numpy as np
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.patches import Circle, Ellipse, Rectangle, FancyArrowPatch  # noqa: E402
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle, Ellipse, Rectangle, FancyArrowPatch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-CLS = ["#1f5fbf", "#d1495b", "#2e9e6a", "#e0a020"]  # class colours s = 0..3 (R = 2)
+CLS = ["#1f5fbf", "#d1495b", "#2e9e6a", "#e0a020"]
 
 
-# --------------------------------------------------------------------------------------------- bias 1D
 def fig_bias_1d(out):
     """Front object = K coincident translucent layers (alpha each), defocused with a uniform lens of radius c."""
     x = np.linspace(-60, 60, 1201)
     K, alpha, half, c = 4, 0.6, 18.0, 14.0
     edge = 3.0
-    layer = alpha / (1 + np.exp(-(half - np.abs(x)) / edge))          # one layer's opacity profile (soft box)
-    def composite(alphas):                                              # front-to-back opacity of the stack
+    layer = alpha / (1 + np.exp(-(half - np.abs(x)) / edge))
+    def composite(alphas):
         T = np.ones_like(x)
         for a in alphas:
             T = T * (1 - a)
         return 1 - T
-    lens = np.linspace(-c, c, 401)                                      # uniform lens (1D aperture)
+    lens = np.linspace(-c, c, 401)
     shift = lambda f, s: np.interp(x - s, x, f, left=0, right=0)
-    ref = np.mean([composite([shift(layer, s)] * K) for s in lens], axis=0)            # E_a[1 - prod(1 - a_k)]
+    ref = np.mean([composite([shift(layer, s)] * K) for s in lens], axis=0)
     blur = np.mean([shift(layer, s) for s in lens], axis=0)
-    btc = composite([blur] * K)                                                         # 1 - prod(1 - E_a[a_k])
+    btc = composite([blur] * K)
     rng = np.random.default_rng(3)
-    mc = np.mean([composite([shift(layer, s)] * K) for s in rng.uniform(-c, c, 256)], axis=0)  # ours, 256 random lens samples
+    mc = np.mean([composite([shift(layer, s)] * K) for s in rng.uniform(-c, c, 256)], axis=0)
     pin = composite([layer] * K)
 
     fig, ax = plt.subplots(1, 2, figsize=(11, 3.6), gridspec_kw={"width_ratios": [1, 1.5]})
@@ -79,11 +75,10 @@ def fig_bias_1d(out):
     print("fig_bias_1d: at the blurred edge ref", round(float(ref[i]), 3), "btc", round(float(btc[i]), 3))
 
 
-# --------------------------------------------------------------------------------------------- method
 def fig_method_overview(out):
     fig = plt.figure(figsize=(14, 4.4))
     gs = fig.add_gridspec(1, 4, width_ratios=[1, 1.05, 1.45, 1.05], wspace=0.25)
-    lens = np.array([[-0.45, -0.35], [0.4, -0.5], [-0.3, 0.45], [0.5, 0.38]])  # stratified lens samples a_s
+    lens = np.array([[-0.45, -0.35], [0.4, -0.5], [-0.3, 0.45], [0.5, 0.38]])
 
     a = fig.add_subplot(gs[0]); a.set_aspect("equal"); a.axis("off")
     a.add_patch(Circle((0, 0), 1, fill=False, lw=2, color="#555"))
@@ -110,8 +105,8 @@ def fig_method_overview(out):
         for j in range(n):
             s = (i % 2) + 2 * (j % 2)
             c.add_patch(Rectangle((i, j), 1, 1, color=CLS[s], alpha=0.16, ec="white", lw=1))
-    mu = np.array([3.6, 3.9]); g = 1.35                                   # Gaussian mean, defocus factor
-    xy = np.array([0.55, -0.35])                                           # one standard-normal draw (scaled)
+    mu = np.array([3.6, 3.9]); g = 1.35
+    xy = np.array([0.55, -0.35])
     L = np.array([[1.3, 0.0], [0.5, 1.0]])
     c.add_patch(Ellipse(mu, 3.0, 2.2, angle=25, fill=False, ls="--", color="#666", lw=1))
     c.plot(*mu, "k+", ms=8); c.text(mu[0] - 1.2, mu[1] - 1.55, "μ (centre camera)", fontsize=7)
@@ -134,7 +129,7 @@ def fig_method_overview(out):
     d = fig.add_subplot(gs[3]); d.set_aspect("equal"); d.axis("off")
     d.add_patch(Circle((0, 0), 1, fill=False, lw=2, color="#555"))
     rng = np.random.default_rng(1)
-    phi = 0.7548776662, 0.5698402910                                       # R2 sequence
+    phi = 0.7548776662, 0.5698402910
     for f in range(12):
         sx, sy = (f * phi[0]) % 1, (f * phi[1]) % 1
         for s in range(4):
@@ -151,7 +146,6 @@ def fig_method_overview(out):
     print("fig_method_overview done")
 
 
-# --------------------------------------------------------------------------------------------- scaling ms
 def fig_scaling_ms(out):
     tags = ["truck", "x1", "x4", "x9", "x16"]
     coc = json.load(open(os.path.join(ROOT, "results/e4/coc_stats.json")))
@@ -164,17 +158,9 @@ def fig_scaling_ms(out):
     ng = {t: coc[t]["n_gaussians"] / 1e6 for t in tags}
     order = sorted(tags, key=lambda t: ng[t])
     series = [("GPS pinhole", lambda t, e: med.get((t, e, "gps_pinhole")), "#8a8a8a", "o--"),
-              ("ours (GPS + interleaved R=2)", lambda t, e: med.get((t, e, "r2")), CLS[0], "o-"),
+              ("SCPS R=2 (ours)", lambda t, e: med.get((t, e, "r2")), CLS[0], "o-"),
               ("GPS + v1 moment matching", lambda t, e: med.get((t, e, "moment")), "#c8553d", "s-"),
-              ("3DGS pinhole (gsplat)", lambda t, e: med.get((t, "pinhole", "gs_pinhole")), "#b0b0b0", "^--"),
-              ("3DGS + DOF-GS-style CoC", lambda t, e: med.get((t, "pinhole", "dofgs")) if False else None, "#d99a1e", "D-")]
-    # DOF-GS timing rows are keyed by the effect they render
-    def dofgs(t, e):
-        for k, v in med.items():
-            if k[0] == t and k[2] == "dofgs" and k[1] == e:
-                return v
-        return None
-    series[4] = ("3DGS + DOF-GS-style CoC", dofgs, "#d99a1e", "D-")
+              ("3DGS pinhole (gsplat)", lambda t, e: med.get((t, "pinhole", "gs_pinhole")), "#b0b0b0", "^--")]
     fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
     for ax, e, title in ((axes[0], "dof16", "depth of field (dof16)"), (axes[1], "mbcam48", "camera motion blur (mbcam48)")):
         for name, fn, col, mk in series:

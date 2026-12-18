@@ -1,26 +1,11 @@
-"""A slow but faithful NumPy re-implementation of GPS's per-Gaussian splatting.
+"""[GPS core + SCPS, NumPy prototype] CPU re-implementation of GPS point splatting.
 
-Mirrors ``splatGaussianPoint`` / ``preprocessGaussiansKernel`` in
-third_party/gaussian-point-splatting/src/core/rendering/passes/gaussian_point_splatting.cu:
-
-  1. expected point count  lambda = 2 pi sqrt|S| Li2(alpha)          (corrected)
-                                    2 pi sqrt|S| alpha               (uncorrected)
-  2. n ~ Poisson(lambda)
-  3. each point: corrected Box-Muller offset, mapped by the lower Cholesky factor
-     (c0, c1, c2) exactly as in the CUDA code, then floored to a pixel
-  4. rejected if outside the 16-px tile-aligned 3-sigma rectangle
-     (``CudaMath::compute2DGaussianBounds3DGS``)
-  5. rejected if alpha * G(mu - floor(p)) < cutoff  -- note GPS evaluates the
-     Gaussian at the *integer corner* of the pixel, not at the sample position
-  6. written with a 64-bit atomicMin of (depth << 36 | rgb36)
-
-Because n is Poisson and points are i.i.d., the probability that a pixel
-receives at least one point is exactly 1 - exp(-Lambda(px)), with
-Lambda(px) = lambda * P(point lands in px and is accepted). ``expected_coverage``
-evaluates this analytically (no Monte Carlo noise), which is what the bias
-experiments use; ``sample_coverage`` is the Monte-Carlo sampler used to validate
-that the analytic expression and the sampler agree.
+Pinhole GPS: Poisson point count, corrected point sampling, acceptance test and the
+64-bit atomicMin depth/colour buffer.
+SCPS: the same splatting with subpixel classes and class-consistent candidate
+filtering (interleaved lens/shutter samples), used to check unbiasedness on CPU.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -41,10 +26,13 @@ COLOR_BITS = 36
 DEPTH_MAX = (1 << DEPTH_BITS) - 1
 
 
+# ------------------------------------------------------------------------------
+# GPS core: analytic expectations of one Gaussian (point count, acceptance, coverage)
+# ------------------------------------------------------------------------------
 @dataclass
 class Gaussian2D:
-    mean: np.ndarray        # (2,)
-    cov: np.ndarray         # (2, 2)
+    mean: np.ndarray
+    cov: np.ndarray
     alpha: float
     cutoff: float = 1.0 / 255.0
 
@@ -88,9 +76,6 @@ def expected_points(g: Gaussian2D, corrected: bool = True) -> float:
     return base * (float(li2(g.alpha)) if corrected else g.alpha)
 
 
-# ---------------------------------------------------------------------------
-# analytic expectation
-# ---------------------------------------------------------------------------
 def pixel_subsamples(width: int, height: int, sub: int):
     """Midpoint quadrature nodes: returns X, Y of shape (H, W, sub*sub)."""
     o = (np.arange(sub) + 0.5) / sub
@@ -128,10 +113,10 @@ def expected_intensity(g: Gaussian2D, width, height, corrected=True, sub=8,
     X, Y = pixel_subsamples(width, height, sub)
     a = g.value(X, Y)
     if corrected:
-        dens = neg_log_transmittance(a)          # lambda * p(x) = -ln(1 - alpha(x))
+        dens = neg_log_transmittance(a)
     else:
-        dens = a                                  # lambda * p(x) = alpha * G(x)
-    lam = dens.mean(axis=-1)                      # integral over a unit pixel
+        dens = a
+    lam = dens.mean(axis=-1)
     return lam * accept_mask(g, width, height, use_bounds, use_cutoff)
 
 
@@ -139,17 +124,12 @@ def expected_coverage(g: Gaussian2D, width, height, **kw):
     return 1.0 - np.exp(-expected_intensity(g, width, height, **kw))
 
 
-# ---------------------------------------------------------------------------
-# Monte-Carlo sampler (mirrors the CUDA loop)
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# GPS core: Monte Carlo point sampling and acceptance
+# ------------------------------------------------------------------------------
 def sample_offsets(rng, alpha: float, lam: float, n_spp: int, corrected=True, exact_li2=True,
                    poisson="exact", k_group: int = 1):
-    """Poisson point counts and (corrected) standard-normal pairs, as in splatGaussianPoint.
-
-    Returns (spp_index, xx, yy): xx, yy are the offsets *before* the Cholesky map.
-    The order of the RNG draws (counts, [grouping], u0, u1) is fixed: every
-    rendering mode below consumes the generator identically for the same scene.
-    """
+    """Poisson point counts and (corrected) standard-normal pairs, as in splatGaussianPoint."""
     if poisson == "exact":
         n = rng.poisson(lam, size=n_spp)
     else:
@@ -172,13 +152,7 @@ def sample_offsets(rng, alpha: float, lam: float, n_spp: int, corrected=True, ex
 
 def sample_points(rng, g: Gaussian2D, n_spp: int, corrected=True, exact_li2=True,
                   poisson="exact", k_group: int = 1):
-    """Draw GPS points for n_spp independent frames.
-
-    Returns (spp_index, ix, iy) of the points *before* acceptance tests.
-    k_group emulates GPS's K = ss^2 point grouping (reduce_point_count): the
-    Poisson count is divided by K with stochastic rounding and each thread
-    draws K points.
-    """
+    """Draw GPS points for n_spp independent frames."""
     lam = expected_points(g, corrected)
     spp, xx, yy = sample_offsets(rng, g.alpha, lam, n_spp, corrected, exact_li2, poisson, k_group)
     c0, c1, c2 = g.chol_gps()
@@ -219,9 +193,9 @@ def sample_coverage(rng, g: Gaussian2D, width, height, n_spp, chunk=2000, **kw):
     return (hits / n_spp).reshape(height, width)
 
 
-# ---------------------------------------------------------------------------
-# 64-bit (depth | colour) frame buffer with atomicMin semantics
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# GPS core: 64-bit depth/colour key and atomicMin visibility buffer
+# ------------------------------------------------------------------------------
 def pack(depth01, rgb):
     """GPS packing: 28-bit fixed-point depth above 3 x 12-bit colour (value*255)."""
     d = np.clip(np.asarray(depth01) * DEPTH_MAX, 0, DEPTH_MAX).astype(np.uint64)
@@ -245,22 +219,13 @@ def splat_atomic_min(buffer, flat_index, keys):
     return buffer
 
 
-# ---------------------------------------------------------------------------
-# multi-Gaussian frame renderer with camera effects (plan v2)
-# ---------------------------------------------------------------------------
-# Rendering modes (``mode`` argument of render_frame_chunks):
-#   "pinhole"           plain GPS
-#   "moment" / "ours"   plan v1: per-Gaussian moment-matched blur (dof_footprint.blur_footprint,
-#                       mass-conserving alpha_b, scaled cutoff), then pinhole GPS
-#   "per_point_offset"  pinhole Gaussian, every point gets its own lens sample
-#   "interleaved"       plan v2 Sec. 2: R*R lens samples per frame (interleave.make_samples);
-#                       each point tests all R*R classes and is splatted to pixel_s only if
-#                       class_of(pixel_s) == s
-#   "shared"            one lens sample per frame for all Gaussians == interleaved with R = 1
 SENTINEL = np.uint64(0xFFFFFFFFFFFFFFFF)
 MODES = ("pinhole", "moment", "ours", "per_point_offset", "interleaved", "shared")
 
 
+# ------------------------------------------------------------------------------
+# Frame renderer: pinhole GPS, shared sample, and SCPS class-consistent candidate filtering
+# ------------------------------------------------------------------------------
 @dataclass
 class Splat:
     """A projected Gaussian: pinhole screen mean / covariance (render-buffer px), view depth."""
@@ -289,8 +254,7 @@ class LensCamera:
 
 
 def _accept(mx, my, cov, alpha, cutoff, ix, iy, width, height):
-    """GPS acceptance (buffer, 16-px tile-aligned 3-sigma rectangle, corner cutoff) for
-    points at integer pixels (ix, iy) of a Gaussian with per-point mean (mx, my)."""
+    """GPS acceptance (buffer, 16-px tile-aligned 3-sigma rectangle, corner cutoff) for points at integer pixels (ix, iy) of a Gaussian with per-point mean (mx, my)."""
     keep = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
     ex = np.ceil(TRUNC_STD * np.sqrt(cov[0, 0]))
     ey = np.ceil(TRUNC_STD * np.sqrt(cov[1, 1]))
@@ -314,15 +278,7 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
                         seed=0, frame_seed0=0, background=(1.0, 1.0, 1.0), chunk=256,
                         corrected=True, exact_li2=True, poisson="exact",
                         sampler="random", run_offsets=(0.0, 0.0, 0.0)):
-    """Render n_frames independent GPS frames; yields (rgb (F,H,W,3) float32, hit (F,H,W) bool).
-
-    Each frame is resolved from a 64-bit (depth | colour) buffer with atomicMin semantics.
-    ``seed`` seeds the numpy generator used for point counts / offsets (and for the per-point
-    lens samples); frame f of the sequence uses interleave.make_samples(R, aperture,
-    frame_seed0 + f, frame_index=f, run_offsets=run_offsets, sampler=sampler) for its lens
-    samples. ``sampler`` defaults to "random" (patch 0007), so that results/multilayer and the
-    other prototype experiments stay reproducible; "ld_fixed_jitter" is the patch-0008 GPS default.
-    """
+    """Render n_frames independent GPS frames; yields (rgb (F,H,W,3) float32, hit (F,H,W) bool)."""
     from dof_footprint import blur_footprint
     from interleave import clamp_R, class_of, make_samples_batch, shifted_mean
 
@@ -333,18 +289,18 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
     if mode == "ours":
         mode = "moment"
     if mode == "interleaved":
-        R = clamp_R(R)                     # 1, 2 or 4, as in make_samples
+        R = clamp_R(R)
     cam = cam or LensCamera()
     rng = np.random.default_rng(seed)
     npix = width * height
     bg = np.asarray(background, dtype=np.float32)
     f_px = np.asarray(cam.f_px, dtype=np.float64)
 
-    # per-splat sampling Gaussians (moment mode replaces them by the blurred footprints)
     prep = []
     for sp in splats:
         g = sp.gaussian()
         if mode == "moment" and cam.aperture > 0:
+            # Baseline v1: independent per-Gaussian blur (moment matching)
             fp = blur_footprint(sp.mean, sp.cov, sp.alpha, coc=cam.coc(sp.depth), scale_cutoff=True)
             g = Gaussian2D(mean=fp.mean, cov=fp.cov, alpha=float(fp.alpha), cutoff=float(fp.alpha_cutoff))
         key = pack(sp.depth / cam.z_far, np.asarray(sp.color)[None])[0]
@@ -354,9 +310,10 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
     while done < n_frames:
         F = min(chunk, n_frames - done)
         if mode == "interleaved":
+            # SCPS: R^2 lens/shutter samples of this frame, one per subpixel class
             n = R * R
             seeds = np.arange(frame_seed0 + done, frame_seed0 + done + F, dtype=np.uint64)
-            lens, _ = make_samples_batch(R, cam.aperture, seeds,        # (F, n, 2)
+            lens, _ = make_samples_batch(R, cam.aperture, seeds,
                                          frame_indices=np.arange(done, done + F), run_offsets=run_offsets,
                                          sampler=sampler)
         all_idx, all_key = [], []
@@ -365,20 +322,23 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
             ox = c0 * xx
             oy = c1 * xx + c2 * yy
             if mode in ("pinhole", "moment"):
+                # GPS pinhole (or pre-blurred Gaussian): one position per point
                 mx = np.full(fr.shape, g.mean[0])
                 my = np.full(fr.shape, g.mean[1])
                 ix = np.floor(g.mean[0] + ox).astype(np.int64)
                 iy = np.floor(g.mean[1] + oy).astype(np.int64)
             elif mode == "per_point_offset":
+                # Ablation: an independent lens sample per point (biased)
                 a = _uniform_disc(rng, fr.shape[0]) * cam.aperture
                 mu = shifted_mean(g.mean[None], sp.depth, cam.focus, f_px, a)
                 mx, my = mu[:, 0], mu[:, 1]
                 ix = np.floor(mx + ox).astype(np.int64)
                 iy = np.floor(my + oy).astype(np.int64)
-            else:  # interleaved
-                mu_s = shifted_mean(g.mean[None, None], sp.depth, cam.focus, f_px, lens)  # (F, n, 2)
+            else:
+                # SCPS: enumerate R^2 candidates q_s = q0 + delta_s, keep iff s(q_s) = s
+                mu_s = shifted_mean(g.mean[None, None], sp.depth, cam.focus, f_px, lens)
                 mxs = mu_s[fr, :, 0]
-                mys = mu_s[fr, :, 1]                                           # (P, n)
+                mys = mu_s[fr, :, 1]
                 cx = np.floor(mxs + ox[:, None]).astype(np.int64)
                 cy = np.floor(mys + oy[:, None]).astype(np.int64)
                 ok = class_of(cx, cy, R) == np.arange(n)[None, :]
@@ -389,6 +349,7 @@ def render_frame_chunks(splats, width, height, n_frames, mode="pinhole", R=1, ca
             keep = _accept(mx, my, g.cov, g.alpha, g.cutoff, ix, iy, width, height)
             all_idx.append(fr[keep] * npix + iy[keep] * width + ix[keep])
             all_key.append(np.full(int(keep.sum()), key, dtype=np.uint64))
+        # GPS visibility: 64-bit atomicMin of (depth, colour) keys
         buf = np.full(F * npix, SENTINEL, dtype=np.uint64)
         if all_idx:
             splat_atomic_min(buf, np.concatenate(all_idx), np.concatenate(all_key))

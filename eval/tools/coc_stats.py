@@ -1,15 +1,9 @@
-"""Blur statistics per scene and camera (daily 2026-10-27 Sec. 22: overhead vs. CoC size, E4 / E8 speed).
+"""[Evaluation tool] Blur size statistics (CoC / motion length) per scene and camera.
 
-For each camera, resolves dof16 / mbcam48 as eval/make_jobs.py does (focus = opacity-weighted median depth
-of the visible Gaussians; aperture so that the CoC radius is 16 px at 3 z_f; camera shift 48 px at z_f) and
-reports over the visible Gaussians (depth > 0.2, centre inside the image), in output pixels:
-  dof16:   z_f, A, CoC radius c = f A |1/z - 1/z_f|   p50 / p95 / max (opacity-weighted quantiles, max unweighted)
-  mbcam48: screen displacement f s / z                 p50 / p95 / max
-With the old clamps (64 / 256 px) the fraction of clamped Gaussians is also given.
-
-    python eval/tools/coc_stats.py --scene x1=data/synthetic/bicycle_dc_x1 ... --cameras every:25,max:8 \
-        --out results/e4/coc_stats.json --md results/e4/coc_stats.md
+Usage:
+    python eval/tools/coc_stats.py --scene x1=data/synthetic/bicycle_dc_x1 --out results/e4/coc_stats.json
 """
+
 from __future__ import annotations
 
 import argparse
@@ -23,9 +17,9 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "eval"))
 sys.path.insert(0, os.path.join(ROOT, "reference"))
-import make_jobs  # noqa: E402
-from cameras import gps_camera, load_cameras_json  # noqa: E402
-from ply_io import sample_means_opacity  # noqa: E402
+import make_jobs
+from cameras import gps_camera, load_cameras_json
+from ply_io import sample_means_opacity
 
 
 def wq(x, w, q):

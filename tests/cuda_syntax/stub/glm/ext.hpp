@@ -1,5 +1,3 @@
-// syntax-check shadow of <glm/ext.hpp>: the full header pulls glm/gtx/io and
-// gtx/pca, whose host-only stream helpers clang (but not nvcc) rejects in CUDA mode.
 #pragma once
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>

@@ -1,15 +1,10 @@
-"""Pick idle-enough GPUs on a shared server (at most 4, never knowingly OOM).
+"""[Evaluation utility] Picks GPUs with enough free memory on a shared server.
 
-A GPU qualifies when its *free* memory is at least ``need_gb * (1 + margin)``.
-Busy-but-roomy GPUs are allowed (other people's jobs may run there); among the
-qualifying ones we prefer low memory use, then low utilisation.
-
-    python eval/gpu_pick.py --need-gb 10 --count 1          # prints e.g. "3"
-    python eval/gpu_pick.py --need-gb 6 --count 4 --wait    # waits until 4 qualify
-    CUDA_VISIBLE_DEVICES=$(python eval/gpu_pick.py --need-gb 10) ./gps_headless ...
-
-Exit status 1 (and no output) if nothing qualifies and --wait is not given.
+Usage:
+    python eval/gpu_pick.py --need-gb 10 --count 1
+    python eval/gpu_pick.py --list
 """
+
 from __future__ import annotations
 
 import argparse
@@ -18,7 +13,7 @@ import subprocess
 import sys
 import time
 
-MAX_GPUS = 4  # project rule: never use more than four GPUs at once
+MAX_GPUS = 4
 
 
 def query():
@@ -34,7 +29,7 @@ def query():
 
 
 def allowed():
-    """GPU_PICK_ALLOWED="4,5,6,7" restricts picking to these indices (GPUs reserved for other work stay untouched)."""
+    """Optional GPU_PICK_ALLOWED="4,5,6,7" restricts picking to these GPU indices."""
     s = os.environ.get("GPU_PICK_ALLOWED", "").strip()
     return {int(x) for x in s.split(",") if x.strip()} if s else None
 

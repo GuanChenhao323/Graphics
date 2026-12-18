@@ -19,11 +19,13 @@ __pycache__/
 *.egg-info/
 
 # data and large outputs (keep small results/ summaries in git)
-data/
+data/*
+!data/SHA256SUMS
 scenes/
 *.ply
 *.zip
 runs/
+runs_verify/
 results/**/*.pfm
 results/**/*.exr
 results/**/*.npy
@@ -34,6 +36,4 @@ results/**/*.npy
 .idea/
 .DS_Store
 *.swp
-
-# local agent worktrees
-.claude/
+scps_results_*.tar.gz

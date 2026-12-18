@@ -1,11 +1,5 @@
-"""Image I/O shared by the reference renderer and the evaluation scripts.
+"""[Reference / Evaluation] Image I/O (PFM, PNG) in the 3DGS colour space."""
 
-All in-memory images are float32 (H, W, 3), row 0 = top, in the 3DGS colour
-space (the space 3DGS and GPS blend in; see docs/math.md "colour space").
-
-PFM follows the format spec (rows stored bottom-to-top), which is also what the
-GPS headless renderer writes, so ``read_pfm`` returns top-down images for both.
-"""
 from __future__ import annotations
 
 import os
@@ -20,7 +14,7 @@ def write_pfm(path: str, img: np.ndarray):
     with open(path, "wb") as f:
         f.write(b"PF\n" if color else b"Pf\n")
         f.write(f"{w} {h}\n".encode())
-        f.write(b"-1.0\n")  # little endian
+        f.write(b"-1.0\n")
         np.ascontiguousarray(np.flipud(img)).astype("<f4").tofile(f)
 
 
@@ -28,7 +22,7 @@ def read_pfm(path: str) -> np.ndarray:
     with open(path, "rb") as f:
         kind = f.readline().strip()
         dims = f.readline().split()
-        while len(dims) < 2:                      # tolerate comments/line breaks
+        while len(dims) < 2:
             dims += f.readline().split()
         w, h = int(dims[0]), int(dims[1])
         scale = float(f.readline().strip())

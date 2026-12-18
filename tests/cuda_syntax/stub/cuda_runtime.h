@@ -1,5 +1,4 @@
-// Minimal CUDA runtime declarations for a *syntax-only* check of GPS/gps-dof
-// sources with clang (-x cuda -nocudainc). Nothing here is ever linked or run.
+// Minimal CUDA runtime stub for the clang syntax check (tests/cuda_syntax/check.sh).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -7,7 +6,7 @@
 #ifndef CUDA_VERSION
 #define CUDA_VERSION 12060
 #endif
-#if defined(__CUDA__)   /* clang in CUDA mode */
+#if defined(__CUDA__)
 #define __host__ __attribute__((host))
 #define __device__ __attribute__((device))
 #define __global__ __attribute__((global))
@@ -16,7 +15,7 @@
 #define __forceinline__ __inline__ __attribute__((always_inline))
 #define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
 #include <__clang_cuda_builtin_vars.h>
-#else                     /* plain C++ translation unit (like a .cpp compiled by the host compiler) */
+#else
 #define __host__
 #define __device__
 #define __global__
@@ -25,7 +24,6 @@
 #define __forceinline__ inline
 #define __launch_bounds__(...)
 #endif
-// device overloads of the C math library (host versions come from <cmath>)
 #define GPSDOF_STUB_MATH1(f) __device__ float f(float); __device__ double f(double);
 #define GPSDOF_STUB_MATH2(f) __device__ float f(float, float); __device__ double f(double, double);
 __device__ float sqrtf(float); __device__ float fabsf(float); __device__ float expf(float); __device__ float logf(float);
@@ -78,11 +76,9 @@ template <class T> cudaError_t cudaMalloc(T** p, size_t n) { return cudaMalloc((
 cudaError_t cudaProfilerStart(); cudaError_t cudaProfilerStop();
 template <class T> cudaError_t cudaMemcpyToSymbol(const T& sym, const void* s, size_t n, size_t off = 0, cudaMemcpyKind k = cudaMemcpyHostToDevice);
 template <class T> cudaError_t cudaMemcpyToSymbolAsync(const T& sym, const void* s, size_t n, size_t off = 0, cudaMemcpyKind k = cudaMemcpyHostToDevice, cudaStream_t st = 0);
-// kernel launch configuration used by clang for <<< >>>
 extern "C" int cudaConfigureCall(dim3 g, dim3 b, size_t smem = 0, cudaStream_t s = 0);
 extern "C" unsigned __cudaPushCallConfiguration(dim3 g, dim3 b, size_t smem = 0, void* s = 0);
 
-// device intrinsics (declarations only)
 __device__ float __expf(float); __device__ float __logf(float); __device__ float __fsqrt_rn(float);
 __device__ void __sincosf(float, float*, float*); __device__ int __float2int_rn(float); __device__ int __float2int_rd(float);
 __device__ int __ffs(int); __device__ float __fadd_rd(float, float);

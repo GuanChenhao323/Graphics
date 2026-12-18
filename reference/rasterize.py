@@ -1,14 +1,8 @@
-"""Pinhole 3DGS rasterisation backends for the reference renderer.
+"""[Baseline: 3DGS pinhole] Sorted 3DGS rasterisation backends.
 
-* ``gsplat``  : nerfstudio gsplat (CUDA). Used for all real reference images.
-* ``numpy``   : a small, slow CPU re-implementation of the original 3DGS forward
-                pass (EWA projection with +0.3 px dilation, depth sort, front-to-back
-                alpha blending, alpha clamped to 0.99, 1/255 cutoff). It exists so
-                that the thin-lens / shutter logic can be unit-tested without a GPU.
-
-Both take OpenCV-convention world-to-camera matrices and pixel intrinsics, and
-return images in the 3DGS colour space (what 3DGS and GPS blend in).
+gsplat (CUDA) for all real images, and a small NumPy implementation for CPU tests.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -19,8 +13,8 @@ SH_C2 = [1.0925484305920792, -1.0925484305920792, 0.31539156525252005, -1.092548
 SH_C3 = [-0.5900435899266435, 2.890611442640554, -0.4570457994644658, 0.3731763325901154,
          -0.4570457994644658, 1.445305721320277, -0.5900435899266435]
 
-NEAR_PLANE = 0.2       # GPS rejects Gaussians with view depth <= 0.2 (loadAndTransformGaussian)
-FAR_PLANE = 10000.0    # GPS default far plane
+NEAR_PLANE = 0.2
+FAR_PLANE = 10000.0
 
 
 def quat_to_rotmat(q):
@@ -121,7 +115,7 @@ def render_numpy(scene, w2c, K, width, height, background=(0.0, 0.0, 0.0), means
         Tl = T[y0:y1, x0:x1]
         dl = done[y0:y1, x0:x1]
         test_T = Tl * (1 - a)
-        stop = (test_T < 1e-4) & (a > 0) & ~dl     # 3DGS: this Gaussian is not added, pixel finishes
+        stop = (test_T < 1e-4) & (a > 0) & ~dl
         a = np.where(dl | stop, 0.0, a)
         img[y0:y1, x0:x1] += (Tl * a)[..., None] * p["rgb"][i]
         T[y0:y1, x0:x1] = Tl * (1 - a)
@@ -135,7 +129,7 @@ class GsplatBackend:
 
     def __init__(self, scene, device="cuda"):
         import torch
-        from gsplat import rasterization  # noqa: F401  (import check)
+        from gsplat import rasterization
 
         self.torch = torch
         self.device = device
@@ -156,8 +150,6 @@ class GsplatBackend:
         bg = torch.tensor(background, device=self.device, dtype=torch.float32)
         m = self.means if means is None else torch.as_tensor(means, device=self.device, dtype=torch.float32)
         with torch.no_grad():
-            # background composited here (= gsplat's T_final * bg): gsplat 1.5.3 rejects
-            # `backgrounds` in packed mode (image_dims is () for packed means2d)
             colors, alphas, _ = rasterization(
                 m, self.quats, self.scales, self.opacities, self.sh,
                 viewmats, Ks, width, height,

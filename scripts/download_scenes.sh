@@ -1,15 +1,9 @@
 #!/usr/bin/env bash
-# Download the pretrained 3DGS models (Kerbl et al. 2023) and extract the scenes we use.
+# [Data] Downloads the pretrained 3DGS models (Kerbl et al. 2023) and extracts scenes.
 #
 #   scripts/download_scenes.sh [scene ...]      default: bicycle truck
-#
 # Result: data/models/<scene>/{cameras.json, cfg_args, point_cloud/iteration_*/point_cloud.ply}
-# The archive (~14 GB) is kept in data/downloads so other scenes can be extracted later.
-#
-# The large scenes of the GPS paper (Opole campus 25M, St. Sebastian church 30M,
-# Jastrzebia Gora 106M) are NOT part of this archive; the GPS README only links videos
-# (data by Teleportour). If they cannot be obtained, use eval/tools/replicate_scene.py
-# to build 25M-100M Gaussian scenes from bicycle for the scaling study.
+# Scenes with 25M-98M Gaussians are built with eval/tools/replicate_scene.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 URL="https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/pretrained/models.zip"
@@ -25,7 +19,6 @@ if [ ! -f "$DL/models.zip" ]; then
 fi
 for s in "${SCENES[@]}"; do
   if [ -d "$ROOT/data/models/$s/point_cloud" ]; then echo "$s: already extracted"; continue; fi
-  # find the folder prefix of the scene inside the archive (e.g. "bicycle/" or "models/bicycle/")
   prefix=$(unzip -Z1 "$DL/models.zip" | grep -E "(^|/)$s/cameras.json$" | head -n1 | sed 's#cameras.json$##')
   if [ -z "$prefix" ]; then echo "scene $s not found in archive"; continue; fi
   tmp=$(mktemp -d)

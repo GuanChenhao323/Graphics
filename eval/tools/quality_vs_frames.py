@@ -1,13 +1,9 @@
-"""E8 quality vs frames (daily 2026-10-27 Sec. 11, item 13).
+"""[SCPS: Frame accumulation] Quality vs. number of accumulated frames (64 / 256 / 1024).
 
-Reads the per-camera metrics of the E8 quality run (64 frames + deterministic baselines) and of
-e8_quality_frames (GPS rows at 256 / 1024 frames), averages over cameras and writes
-  <out>/quality_vs_frames.md   table, GPS methods per frame count, baselines once
-  <out>/quality_vs_frames.png  PSNR / SSIM / LPIPS / FLIP vs frames, baselines as horizontal lines
-
-  python eval/tools/quality_vs_frames.py results/e8/quality_vs_frames_raw.csv --out results/e8
-The CSV columns: source,camera,effect,method,frames,psnr,ssim,lpips,flip (one row per image).
+Usage:
+    python eval/tools/quality_vs_frames.py results/e8/quality_vs_frames_raw.csv --out results/e8
 """
+
 import argparse
 import collections
 import csv
@@ -17,14 +13,13 @@ import statistics
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 
-GPS = {"r2": "GPS + interleaved R=2 (ours)", "r4": "GPS + interleaved R=4",
+GPS = {"r2": "SCPS R=2 (ours)", "r4": "SCPS R=4",
        "moment": "GPS + v1 moment matching", "gps_pinhole": "GPS pinhole"}
-BASE = {"postdof": "GPS + post-process DoF", "dofgs": "3DGS + DOF-GS-style CoC",
-        "gs_pinhole": "3DGS pinhole"}
+BASE = {"gs_pinhole": "3DGS pinhole"}
 COLOR = {"r2": "#1f5fbf", "r4": "#6fa0e8", "moment": "#c8553d", "gps_pinhole": "#8a8a8a",
-         "postdof": "#2e9e6a", "dofgs": "#d99a1e", "gs_pinhole": "#b0b0b0"}
+         "gs_pinhole": "#b0b0b0"}
 METRICS = [("psnr", "PSNR (dB) ↑"), ("ssim", "SSIM ↑"), ("lpips", "LPIPS ↓"), ("flip", "FLIP ↓")]
 EFFECTS = ["dof16", "mbcam48"]
 

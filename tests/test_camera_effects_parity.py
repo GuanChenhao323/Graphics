@@ -1,29 +1,13 @@
-"""CUDA-header / Python parity of the camera-effect formulas.
+"""[Test: CUDA vs. Python] Parity of the renderer formulas with the Python prototypes.
 
-Compiles tests/cpp/test_camera_effects.cpp with the host C++ compiler against
-the *patched* GPS sources (gps/src/dof/camera_effects.cuh) and checks
+Compiles tests/cpp/test_camera_effects.cpp against the patched renderer and checks the
+moment-matching footprint, the SplitMix64 stream, make_samples, run_offsets, subpixel
+classes and candidate shifts bit for bit.
 
-1. v1 moment matching: 2000 random cases of blur_footprint against
-   prototype/dof_footprint.py;
-2. interleaved sampling (patches 0007/0008) against the *specification* written in
-   the header comment of make_samples (re-implemented below, independently of both
-   twins): splitmix64 stream bit for bit, run_offsets, make_samples for all frame
-   samplers ("random" = patch 0007, "ld" = frame-indexed R2 / golden-ratio shift,
-   "ld_fixed_jitter"; several frame indices and run offsets), class_of, shifted_mean;
-3. interleaved sampling against the Python twin prototype/interleave.py
-   (make_samples(R, aperture, frame_seed, frame_index, run_offsets, sampler),
-   run_offsets(seed), class_of(x, y, R), shifted_mean(mu, depth, z_f, f_px_xy, a));
-   lens / shutter values must agree bit for bit as float32;
-4. sample statistics of the C++ generator for all samplers, and their 64-frame error
-   on smooth lens-only / shutter-only integrands (docs/math.md Sec. 11.7): "ld" must
-   beat "random" on the shutter and must not be worse on the lens; "ld_fixed_jitter"
-   must beat "random" on both;
-5. the C++ self-check of the kernel's candidate loop (patch-0008 class-test-first
-   ordering: union bounds, expected number of splats per sample, pinhole reduction,
-   class means equal to patch 0007's definition).
-
-Run:  python tests/test_camera_effects_parity.py [--gps-src build/gps/src] [--cxx g++] [--require-twin]
+Usage:
+    python tests/test_camera_effects_parity.py --gps-src build/gps/src
 """
+
 from __future__ import annotations
 
 import argparse
@@ -37,14 +21,11 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "prototype"))
-from dof_footprint import blur_footprint, coc_radius_px  # noqa: E402
+from dof_footprint import blur_footprint, coc_radius_px
 
 MASK64 = (1 << 64) - 1
 
 
-# ---------------------------------------------------------------------------
-# specification of make_samples (camera_effects.cuh, "EXACT ALGORITHM")
-# ---------------------------------------------------------------------------
 class SplitMix64:
     def __init__(self, seed: int):
         self.state = seed & MASK64
@@ -120,18 +101,16 @@ def spec_make_samples(R: int, aperture: float, frame_seed: int, frame_index: int
 
 
 def spec_class_of(x: int, y: int, R: int) -> int:
-    return (x % R) + R * (y % R)  # Python % is already non-negative
+    return (x % R) + R * (y % R)
 
 
 def spec_shifted_mean(mu, depth, z_f, f_px_xy, a):
     return np.asarray(mu, np.float64) + np.asarray(f_px_xy, np.float64) * np.asarray(a, np.float64) * (1.0 / z_f - 1.0 / depth)
 
 
-# ---------------------------------------------------------------------------
 def build(gps_src, cxx):
     glm = os.path.join(gps_src, "..", "packages", "glm")
     exe = os.path.join(tempfile.mkdtemp(), "tce")
-    # -ffp-contract=off: GpsDof::mul_rn / add_rn / sub_rn are plain float ops on the host (patch 0010)
     cmd = [cxx, "-std=c++17", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", f"-I{gps_src}", f"-I{glm}",
            os.path.join(ROOT, "tests", "cpp", "test_camera_effects.cpp"), "-o", exe]
     subprocess.run(cmd, check=True)
@@ -188,7 +167,6 @@ def cpp_samples(exe, cases):
     out = call(exe, "samples", inp).split("end\n")
     res = []
     for blk in out[:len(cases)]:
-        # %.9g round-trips float32 exactly: parse, then round to float32 for a bitwise comparison
         arr = np.array([[float(v) for v in ln.split()] for ln in blk.strip().splitlines()], np.float64).astype(np.float32)
         res.append((arr[:, :2], arr[:, 2]))
     return res
@@ -201,15 +179,15 @@ def sample_cases(seed=1):
     rng = np.random.default_rng(seed)
     cases = []
     for k in range(1200):
-        R = [1, 2, 4, 3, 8][k % 5]  # 3 and 8 exercise the clamp to {1, 2, 4}
+        R = [1, 2, 4, 3, 8][k % 5]
         A = 0.0 if k % 7 == 0 else float(np.float32(rng.uniform(1e-3, 0.5)))
-        s = int(rng.integers(0, 2 ** 32)) if k > 9 else k // 2  # includes seeds 0..4
+        s = int(rng.integers(0, 2 ** 32)) if k > 9 else k // 2
         sampler = ("ld", "random", "ld_fixed_jitter")[k % 3]
         fi = FRAME_INDICES[(k // 2) % len(FRAME_INDICES)] if k % 3 else int(rng.integers(0, 2 ** 32))
         if k % 13 == 0:
             off = (0.0, 0.0, 0.0)
         elif k % 13 == 1:
-            off = (float(np.nextafter(1.0, 0.0)),) * 3  # largest double below 1
+            off = (float(np.nextafter(1.0, 0.0)),) * 3
         else:
             off = tuple(float(v) for v in rng.random(3))
         cases.append((R, A, s, fi, sampler, off))
@@ -224,7 +202,6 @@ def check_prng(exe):
         exp = [rng.next() for _ in range(64)]
         if [int(v) for v in ln.split()] != exp:
             return False
-    # published splitmix64 reference value for state 0
     return SplitMix64(0).next() == 0xE220A8397B1DCDAF
 
 
@@ -235,7 +212,6 @@ def compare_samples(got, exp, A):
     gl64, el64 = gl.astype(np.float64), el.astype(np.float64)
     lens_err = float(np.max(np.abs(gl64 - el64))) / max(A, 1e-30) if A > 0 else float(np.max(np.abs(gl64)))
     t_err = float(np.max(np.abs(gt.astype(np.float64) - et.astype(np.float64))))
-    # the permutation must match exactly: ordering of the shutter strata
     n = len(gt)
     same_perm = np.array_equal(np.floor(gt.astype(np.float64) * n).astype(int), np.floor(et.astype(np.float64) * n).astype(int))
     bitwise = np.array_equal(gl.view(np.uint32), el.view(np.uint32)) and np.array_equal(gt.view(np.uint32), et.view(np.uint32))
@@ -263,14 +239,13 @@ def check_samples_vs(exe, make, label):
     return ok
 
 
-def check_random_is_0007(make, label):
-    """sampler="random" ignores frame_index / run_offsets and equals the 0007 specification."""
+def check_random_sampler(make, label):
     ok = True
     for k, (R, A, s, fi, _, off) in enumerate(sample_cases(seed=5)[:300]):
         a = make(R, A, s, fi, off, "random")
-        b = spec_make_samples(R, A, s)  # 0007: no frame index, no offsets
+        b = spec_make_samples(R, A, s)
         ok &= np.array_equal(np.asarray(a[0], np.float32), b[0]) and np.array_equal(np.asarray(a[1], np.float32), b[1])
-    print(f"{label} sampler 'random' == patch 0007 make_samples (frame index / offsets ignored): {'PASS' if ok else 'FAIL'}")
+    print(f"{label} sampler 'random' == independent-frame make_samples (frame index / offsets ignored): {'PASS' if ok else 'FAIL'}")
     return ok
 
 
@@ -279,7 +254,7 @@ def check_offsets_vs(exe, run_offsets, label):
     out = call(exe, "offsets", "".join(f"{s}\n" for s in seeds)).strip().splitlines()
     ok = True
     for sd, ln in zip(seeds, out):
-        got = tuple(float(v) for v in ln.split())  # %.17g round-trips doubles exactly
+        got = tuple(float(v) for v in ln.split())
         ok &= got == tuple(run_offsets(sd))
     print(f"run_offsets C++ vs {label}: {'identical' if ok else 'DIFFERENT'} -> {'PASS' if ok else 'FAIL'}")
     return ok
@@ -290,17 +265,15 @@ def check_sample_statistics(exe):
     ok = True
     for R, smp in ((2, "random"), (4, "random"), (2, "ld"), (4, "ld"), (2, "ld_fixed_jitter"), (4, "ld_fixed_jitter")):
         n = R * R
-        # ld: one run (offsets of seed 77), frames 0..399, as the headless runner would draw them
         off = spec_run_offsets(77)
         cases = [(R, 1.0, 1000 + k, k, smp, off) for k in range(400)]
         got = cpp_samples(exe, cases)
-        lens = np.stack([g[0] for g in got])          # (frames, n, 2)
-        t = np.stack([g[1] for g in got])             # (frames, n)
+        lens = np.stack([g[0] for g in got])
+        t = np.stack([g[1] for g in got])
         in_disc = np.all(np.hypot(lens[..., 0], lens[..., 1]) <= 1.0 + 1e-6)
         strata = np.all(np.sort(np.floor(t * n), axis=1) == np.arange(n))
-        r2 = np.mean(np.sum(lens ** 2, -1))           # uniform unit disc: E|a|^2 = 1/2
-        mean_t = float(np.mean(t))                    # 1/2
-        # per class, over frames, the lens sample must be uniform on the disc (CP shift)
+        r2 = np.mean(np.sum(lens ** 2, -1))
+        mean_t = float(np.mean(t))
         per_class_r2 = np.mean(np.sum(lens ** 2, -1), axis=0)
         cls_ok = np.all(np.abs(per_class_r2 - 0.5) < 0.06)
         this = bool(in_disc and strata and abs(r2 - 0.5) < 0.02 and abs(mean_t - 0.5) < 0.02 and cls_ok)
@@ -312,13 +285,7 @@ def check_sample_statistics(exe):
 
 
 def check_ld_convergence(exe, R=2, frames=64, runs=48):
-    """64-frame RMS error of smooth lens-only and shutter-only integrands, per frame sampler.
-
-    lens:    h(a) = (a_x + 0.3)^2 + cos(3 a_y) + [|a - (0.3, 0)| < 0.4]   on the unit disc
-    shutter: h(t) = sin(2 pi t) + [t < 0.37]                              on [0, 1)
-    averaged over all R*R classes of all frames (equal class weights, what one output pixel
-    sees). Runs use the headless conventions: frame f = 0..frames-1, offsets = run_offsets(run).
-    """
+    """64-frame RMS error of smooth lens-only and shutter-only integrands, per frame sampler."""
     def h_lens(a):
         return (a[..., 0] + 0.3) ** 2 + np.cos(3.0 * a[..., 1]) + (np.hypot(a[..., 0] - 0.3, a[..., 1]) < 0.4)
 
@@ -369,10 +336,10 @@ def check_class_shift(exe, class_of, shifted_mean, label, seed=2):
     g = np.array([[float(v) for v in ln.split()] for ln in call(exe, "shifted", inp).strip().splitlines()])
     worst = 0.0
     for r, gm in zip(rows, g):
-        r = [float(np.float32(v)) for v in r]  # what the C++ side parsed
+        r = [float(np.float32(v)) for v in r]
         e = np.asarray(shifted_mean(np.array(r[0:2]), r[2], r[3], np.array(r[4:6]), np.array(r[6:8])), np.float64)
         worst = max(worst, float(np.max(np.abs(gm - e))))
-    ok = cls_ok and worst < 5e-3  # pixels; float32 rounding of |mu| <= 4000 and shifts <= ~1e4 px
+    ok = cls_ok and worst < 5e-3
     print(f"class_of / shifted_mean C++ vs {label}: class_of {'identical' if cls_ok else 'DIFFERENT'}, "
           f"shifted_mean max abs. error {worst:.2e} px -> {'PASS' if ok else 'FAIL'}")
     return ok
@@ -396,7 +363,7 @@ def main():
     print(f"splitmix64 stream C++ vs specification: {'identical' if prng_ok else 'DIFFERENT'} -> {'PASS' if prng_ok else 'FAIL'}")
     ok &= prng_ok
     ok &= check_samples_vs(exe, spec_make_samples, "specification")
-    ok &= check_random_is_0007(spec_make_samples, "specification")
+    ok &= check_random_sampler(spec_make_samples, "specification")
     ok &= check_offsets_vs(exe, spec_run_offsets, "specification")
     print("sample statistics (C++):")
     ok &= check_sample_statistics(exe)
@@ -404,7 +371,7 @@ def main():
     ok &= check_class_shift(exe, spec_class_of, spec_shifted_mean, "specification")
 
     try:
-        import interleave  # prototype/interleave.py
+        import interleave
         twin = (interleave.make_samples, interleave.class_of, interleave.shifted_mean, interleave.run_offsets)
     except (ImportError, AttributeError) as ex:
         twin = None
@@ -415,7 +382,7 @@ def main():
             ok = False
     if twin is not None:
         ok &= check_samples_vs(exe, twin[0], "prototype/interleave.py")
-        ok &= check_random_is_0007(twin[0], "prototype/interleave.py")
+        ok &= check_random_sampler(twin[0], "prototype/interleave.py")
         ok &= check_offsets_vs(exe, twin[3], "prototype/interleave.py")
         ok &= check_class_shift(exe, twin[1], twin[2], "prototype/interleave.py")
 
@@ -424,7 +391,6 @@ def main():
     print("  " + out.stdout.strip().replace("\n", "\n  "))
     ok &= out.returncode == 0
 
-    # [patch 0009] warp-compacted schedule == per-lane loop (host-emulated 32-lane warp)
     out = subprocess.run([exe, "compaction"], capture_output=True, text=True)
     print("warp-compaction schedule check (host emulation):")
     print("  " + out.stdout.strip().replace("\n", "\n  "))

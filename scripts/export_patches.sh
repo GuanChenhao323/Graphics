@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate patches/ from the commits in build/gps on top of the pinned GPS commit.
+# [Renderer build] Regenerates patches/ from the commits in build/gps.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/build/gps"

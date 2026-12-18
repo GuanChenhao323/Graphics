@@ -2,12 +2,12 @@
 
 This note is the reference for the method section of the report. Every formula
 here is implemented twice — in CUDA (`build/gps/src/dof/camera_effects.cuh`, shipped
-as `patches/0001` and `patches/0007`) and in Python (`prototype/dof_footprint.py`,
+as `patches/0001` and `patches/0002`) and in Python (`prototype/dof_footprint.py`,
 `prototype/interleave.py`) — and `tests/test_camera_effects_parity.py` checks that
 the two agree. Numbers quoted below come from `results/bias/` (CPU experiment,
 `prototype/test_bias.py`).
 
-**Status (plan v2, 2026-10-26).** The method is *interleaved lens/shutter sampling*
+**Status.** The method is *interleaved lens/shutter sampling*
 (Sec. 11). The per-Gaussian moment matching of Sec. 3–7 is the **v1 baseline**: it
 has a systematic bias on stacked Gaussians (Sec. 11.1) and is kept in the renderer
 behind `--no-interleave` / `"method": "moment"` for comparison.
@@ -147,7 +147,7 @@ approximation error and the tile rectangles, but it is not needed against point
 explosion. The CUDA frame-time measurements (T4, scaling) will show which of these
 dominates.
 
-## 7. v1 baseline: exact disc (planning doc Sec. 5.4; dropped in plan v2)
+## 7. v1 baseline: exact disc
 
 Because GPS only needs α_b(q) and samples from −ln(1−α_b(q)), we can use the true
 convolution α_b(q) = α·(G ⊛ U_disc(c))(q) and sample it by rejection from the
@@ -183,7 +183,7 @@ but it is not what GPS computes.
   also uses the shutter-close camera, so a Gaussian that is behind the near plane at
   shutter close contributes no streak, and one whose shutter-open position is behind
   the camera gets no motion blur.
-* **Since patch 0007** (interleaved, Sec. 11): occlusion culling still defaults to off
+* **SCPS** (Sec. 11): occlusion culling still defaults to off
   whenever a blur is on (headless jobs without an explicit `occlusion_culling`); BVH
   culling is bypassed under motion blur as before **and under interleaved DoF**, so the
   border loss described above no longer exists for the interleaved method (it remains
@@ -211,10 +211,10 @@ but it is not what GPS computes.
    apply; item 3 applies in the form of Sec. 11.5 (centre-camera Σ and colour, screen-space
    linear motion).
 
-## 11. Interleaved lens/shutter sampling (the method since plan v2)
+## 11. Interleaved lens/shutter sampling (SCPS)
 
-English version of `docs/plan_v2_interleaved.md` Sec. 1–2, with the details the
-CUDA implementation (`patches/0007`) had to settle. Python twin: `prototype/interleave.py`.
+SCPS as implemented in `patches/0001` (sampler) and `patches/0002` (kernels).
+Python twin: `prototype/interleave.py`.
 
 ### 11.1 Why per-Gaussian blur is biased on stacked Gaussians
 
@@ -317,12 +317,12 @@ as for pinhole GPS. In focus (all μ_{i,s} equal) exactly one class matches — 
 the common pixel — and the method is pinhole GPS (R = 1 always has the single candidate of
 class 0). The host emulation of the kernel loop measures 1.0007 accepted candidates per
 sample over random footprints, defocus and motion (`tests/cpp/test_camera_effects.cpp
-selfcheck`; 0.995–1.000 with the patch-0008 test set, which adds motion-only cases and
+selfcheck`; 0.995–1.000 with the extended test set, which adds motion-only cases and
 counts the tile-box rejections). λ, the K grouping, the workload distributor and the
 expected number of atomics are unchanged. Rejections at the tile rectangle grow only
 through the larger union bounds (Sec. 11.6).
 
-**Cost, class test first (patch 0008).** The candidates differ only by the per-class offset
+**Cost, class test first.** The candidates differ only by the per-class offset
 off_s = a_s · c_i (lens part; c_i = f·g(z_i) is per Gaussian) plus t_s·(p_close − p_open)
 under motion, so the kernel orders the work by cost:
 
@@ -337,18 +337,15 @@ under motion, so the kernel orders the work by cost:
 
 So the extra work per sample is ≈ R² × 6–7 instructions (R² × 10–12 with motion and DoF)
 plus one bounds computation, with no extra memory traffic: the expected number of image
-reads and atomics stays one. Patch 0007 did the full bounds / mean work per candidate and,
-more importantly, kept all classes' means and bounds live across the sample loop (152
-registers instead of 51; occupancy, not the R² loop, dominated). Patch 0008 keeps per-class
-values out of registers (constant-bank operands, explicit fmaf that cannot be hoisted, a
-run-time class index in the accept loop) and gives every mode its own kernel; see
-`docs/gps_notes.md`, "Patch 0008".
+reads and atomics stays one. Per-class values stay out of registers (constant-bank operands,
+explicit fmaf that cannot be hoisted, a run-time class index in the accept loop) and every
+mode has its own kernel.
 
-**Warp compaction does not change the estimator (patch 0009).** A frame is a deterministic
+**Warp compaction does not change the estimator.** A frame is a deterministic
 function of the random inputs: the Poisson counts drawn in preprocessing, and each splat thread's
 pcg2d stream (seeded by its point index and the frame seed). Given those, the frame depends only on
 the *set* of accepted candidates (i, xy, s) that pass the tests of Sec. 11.2 and on their words
-(pixel, pass, depth | colour). Patch 0009 leaves all of this alone:
+(pixel, pass, depth | colour). Warp compaction leaves all of this alone:
 - the counts, the seeds and each thread's draw order are untouched;
 - the class test is the same;
 - the consumer lane recomputes q_s, μ_s, the bounds, α, the 1/255 test and the depth from
@@ -358,7 +355,7 @@ What changes is which lane executes a candidate and when. That only reorders the
 image buffer, and the combine is order-independent: `atomicMin` (and the integer CAS of
 `atomicAddColor`) is commutative, associative and idempotent, and the early-out read only skips
 writes that could not lower the stored word. So for every realisation of the random inputs the
-compacted frame equals the patch-0008 frame bit for bit. A fortiori its expectation is unchanged,
+compacted frame equals the per-lane-loop frame bit for bit. A fortiori its expectation is unchanged,
 and so are the class-by-class unbiasedness of Sec. 11.3 and the expected number of splats of this
 section. The host emulation (`tests/cpp/test_camera_effects.cpp compaction`) checks that the multisets
 of (lane, draw, class, pixel, pass, depth | colour) agree. This contrasts with the diagnostic "first
@@ -380,7 +377,7 @@ do *not* make this approximation; they reach 35.6–35.8 dB against the referenc
 first-order covariance term is expected to be negligible. E0 (interleaved R = 1 vs
 `shared_sample.py`, ±0.3 dB) measures exactly this difference.
 
-### 11.6 Implementation notes (patch 0007)
+### 11.6 Implementation notes
 
 * `loadAndTransformGaussian` (run by the preprocess kernel and again by every point thread)
   skips `blur_footprint` when interleaved and returns the pinhole μ, Σ, det, α_scale = 1,
@@ -400,31 +397,28 @@ first-order covariance term is expected to be negligible. E0 (interleaved R = 1 
 * Clamps carried over from v1: the CoC clamp `coc_max_px` becomes |1/z_f − 1/z| ≤
   coc_max / (max(f)·A), identical to v1's clamp of c; the motion clamp `motion_max_px`
   shortens the 3D segment towards the shutter-close end (screen motion and depth change
-  scaled together). Set both to 0 for the unclamped integral the reference computes; since patch
-  0010 that is the default for every method (they were 64 / 256 px).
+  scaled together). Set both to 0 for the unclamped integral the reference computes; that is the default for every method.
 * Classes live on (x, y) of the supersampled buffer only; the `numPasses` layers
   (`--samples-per-pixel`) of a pixel share its class. Using the pass index as an extra
-  class dimension is the optional extension of plan v2 Sec. 2.5.
+  class dimension is a possible extension.
 * The v1 baseline (Sec. 3–7) is unchanged behind `interleaved = false`.
-* Patch 0008 moved the interleaved path into separate kernels (`preprocessGaussiansKernel<true>`,
+* The interleaved path has separate kernels (`preprocessGaussiansKernel<true>`,
   `splatGaussianPointsKernelInterleaved<R, MOTION>`, picked on the host) with its own
-  `loadAndTransformGaussianInterleaved`; the pinhole / moment kernels are the patch-0006 code
-  again. The per-frame samples live in `__constant__` memory (`InterleaveSamples`: f·(a_x, −a_y)
+  `loadAndTransformGaussianInterleaved`; the pinhole / moment kernels are the GPS kernels. The per-frame samples live in `__constant__` memory (`InterleaveSamples`: f·(a_x, −a_y)
   and t_s), and the splat loop is the class-test-first loop of Sec. 11.4. Under
   `ENABLE_IMMEDIATE_SPLATTING` the interleaved preprocess kernel never splats immediately;
   small Gaussians go through the interleaved splat kernel.
 
-### 11.7 Frame-indexed stratification across frames (patch 0008)
+### 11.7 Frame-indexed stratification across frames
 
-Sec. 11.3 stratifies the R² samples *within* a frame; patch 0007 drew every frame
-independently, so the 64-frame average is plain Monte Carlo across frames, RMSE ∝ F^(−1/2).
-Patch 0008 indexes the per-frame randomisation by the frame number f = 0, 1, … instead.
+Sec. 11.3 stratifies the R² samples *within* a frame; with independent frames (`random`) the 64-frame average is plain Monte Carlo across frames,
+RMSE ∝ F^(−1/2). The default samplers index the per-frame randomisation by the frame number f = 0, 1, …
 Three samplers (`frame_sampler`), all with the same per-frame splitmix64(frame_seed) stream
 for the shutter permutation:
 
 | sampler | CP shift (s_x, s_y) | within-cell lens jitter | shutter strata t_k |
 |---|---|---|---|
-| `random` (= 0007) | uniform() per frame | uniform() per frame | (k + uniform())/n |
+| `random`  | uniform() per frame | uniform() per frame | (k + uniform())/n |
 | `ld` | frac(f·α + o) | uniform() per frame | (k + o_f)/n |
 | `ld_fixed_jitter` (**default**) | frac(f·α + o) | fixed per run | (k + o_f)/n |
 
@@ -449,7 +443,7 @@ interleaved copies of the golden-ratio sequence. This is what `ld_fixed_jitter` 
 **Unbiasedness and consistency.** For every fixed f the offsets o, u and the per-run jitter
 are uniform, so each frame, taken alone and averaged over runs, has exactly the distribution
 of Sec. 11.3 (each class: a uniform on the disc, t uniform, a ⟂ t through the independent
-permutation); E[frame] and hence the expectation of every frame average are those of 0007 —
+permutation); E[frame] and hence the expectation of every frame average are those of `random` —
 the estimator is unbiased over runs. Within one run the frames are deterministic functions of
 the fixed jitter and offsets, but the per-class sequences are uniformly distributed modulo 1
 (Weyl), so the frame average of a Riemann-integrable integrand converges to the integral: the
@@ -482,7 +476,7 @@ sin 2πt, [t < 0.37]):
 `tests/test_camera_effects_parity.py` (`check_ld_convergence`) re-checks the R = 2 case on
 the C++ generator. What E1-style runs should show: mbcam* jobs (shutter) gain with both
 `ld` samplers, dof* jobs (lens) only with `ld_fixed_jitter`. `frame_sampler: "random"`
-reproduces 0007 bit for bit (E0 cross-check against `shared_sample.py --sampler random`).
+is the independent-frame variant (E0 cross-check against `shared_sample.py --sampler random`).
 
 Interaction with the interleaving: all R² classes of a frame share the shift, so the classes
 stay stratified against each other within each frame. The viewer uses f = `settings.frame`
